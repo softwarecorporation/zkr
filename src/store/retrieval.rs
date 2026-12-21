@@ -660,7 +660,7 @@ fn lexical_terms(query: &str) -> Vec<String> {
 const MAX_LEXICAL_TERMS: usize = 32;
 pub(super) const MAX_EXCERPT_BYTES: usize = 4096;
 
-fn bounded_excerpt(mut excerpt: String) -> String {
+pub(super) fn bounded_excerpt(mut excerpt: String) -> String {
     if excerpt.len() <= MAX_EXCERPT_BYTES {
         return excerpt;
     }

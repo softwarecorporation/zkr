@@ -78,7 +78,19 @@ The following describes the implementation, not a guarantee that a cited source 
 - **A link has no link-time field.** Historical retrieval filters the claim, source, and evidence timestamps, but `claim_evidence` has no timestamp for when a link was added ([schema](../src/store/schema.rs), [retrieval](../src/store/retrieval.rs)). A later link to older evidence can therefore appear in an earlier view. Test a full export and apply round trip before designing a migration that adds link time.
 - **A gap is not calibrated uncertainty.** Search reports `no cited memory matched` only when it returns no items. A nonempty result has no indication that a question is only partly answered, that retrieval missed relevant evidence, or that another source contradicts it. `wake` separately reports when no live summary fits its budget ([retrieval](../src/store/retrieval.rs), [summaries](../src/store/summaries.rs)). These are useful missing-result signals, not a general abstention decision.
 
-The highest-value next capability is an evidence dossier for a claim: return all visible support and contradiction links, source revisions, and deletion or correction status, with an explicit indication when results are incomplete. Keep it bounded and scoped. A separate temporal comparison could show what was believed at two valid and recorded times, including evidence gained or lost. A question generator could use unresolved targets and conflicting dossiers to suggest what to ask next, without converting its suggestions into accepted claims. Evaluate these against examples with known sources, late links, deleted support, conflicts, missing answers, and two tenants before using them as retrieval authority.
+`evidence-dossier` implements the scoped claim evidence dossier: visible support and contradiction links with source revisions, bounded quotes, timestamps, correction links, a `contested` flag, and `complete`/`gaps`. Deleted evidence is excluded and reported only as an unavailable-link count. `temporal-compare` shows what was believed for one exact subject and predicate at two valid and recorded times, including visible evidence IDs gained or lost. Both reads are bounded, read-only, and change no claims or retrieval scores. Remaining limits: claim-evidence links have no recorded timestamp, so evidence visibility in historical snapshots is filtered by source and evidence timestamps only and reported as a limitation; spans remain unimplemented; contradictions are visible but not adjudicated; a gap is not calibrated uncertainty; and a question generator over unresolved targets and conflicting dossiers remains future work. Tests cover known sources, late links, deleted support, conflicts, truncation, missing answers, and two tenants; the frozen retrieval benchmark is still required before treating either read as retrieval authority.
+
+### Evidence discipline carried over from Lyceus memory research
+
+Lyceus's memory work (in the separate `tschk/lyceus` research codebase) distinguishes prompt context, temporary state, and durable personal state; measures correction and unrelated retention per case; and reports incomplete or unresolved results instead of averaging failures away. The transferable rules applied in zkr are:
+
+- Keep durable, cited records authoritative and retrieval scores or views unable to change truth.
+- Make corrections and contradictions inspectable without silently rewriting history or reviving deleted evidence.
+- Report each claim and evidence link separately, with explicit `gaps` and `limitations` instead of implying completeness.
+- Keep visibility time-bounded: historical reads use valid and recorded intervals and never expose tombstoned evidence.
+- Do not claim semantic recall from storage mechanics: a dossier proves provenance and visibility, not that a claim is true or that a model learned it.
+
+Lyceus's learned in-model memory results are out of scope for zkr, and these reads make no learned-memory claim.
 
 ## Associative memory audit
 

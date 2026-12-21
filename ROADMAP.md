@@ -13,10 +13,11 @@ zkr stays a neutral Rust crate and CLI. Agent-specific behavior remains in `plug
 - Ordered schema migrations with populated fixtures from every supported historical version.
 - Scoped export and idempotent, caller-identified import (`apply`) that round-trips one tenant/person.
 - Native OpenClaw and Hermes adapters over the same CLI contract.
+- Scoped claim evidence dossiers with bounded support and contradiction links, correction lineage, and explicit incompleteness gaps, plus bitemporal belief comparisons for one subject and predicate.
 
 ## Next, in order
 
 1. **Frozen retrieval benchmark:** check FTS-only, dense-only, and hybrid retrieval against corrections, deletion, multilingual paraphrases, abstention, and tenant isolation.
 2. **Evidence-backed graph expansion:** add typed adjacency only if the frozen benchmark proves a repeatable gain over hybrid retrieval.
 
-Approximate vector indexes, hosted services, schedulers, and bundled embedding models remain deferred until exact scan or caller-managed inference is measurably insufficient.
+Claim-evidence links still lack a recorded timestamp; a schema migration that adds link time needs a full `export`/`apply` round-trip test first. Approximate vector indexes, hosted services, schedulers, and bundled embedding models remain deferred until exact scan or caller-managed inference is measurably insufficient.
