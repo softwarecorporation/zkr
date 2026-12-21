@@ -28,6 +28,7 @@ fn dossier(db: &MemoryDb, claim_id: &ClaimId, limit: u32) -> EvidenceDossier {
         person_id: PersonId("sam".into()),
         claim_id: claim_id.clone(),
         limit,
+        enabled_features: Vec::new(),
     })
     .unwrap()
 }
@@ -46,6 +47,7 @@ fn compare(
         from,
         to,
         limit,
+        enabled_features: Vec::new(),
     })
     .unwrap()
 }
@@ -269,6 +271,13 @@ fn dossier_truncates_each_relation_and_bounds_quotes() {
         .find(|item| item.evidence_id == long_support.evidence_id)
         .unwrap();
     assert_eq!(long.quote.len(), 4096);
+    assert!(long.quote_truncated);
+    let short = capped
+        .supports
+        .iter()
+        .find(|item| item.evidence_id == remembered.evidence_id)
+        .unwrap();
+    assert!(!short.quote_truncated);
 }
 
 #[test]
@@ -285,6 +294,7 @@ fn dossier_is_scoped_and_not_found_for_unknown_or_foreign_claims() {
             person_id: PersonId("sam".into()),
             claim_id: ClaimId("missing".into()),
             limit: 10,
+            enabled_features: Vec::new(),
         }),
         Err(Error::NotFound)
     ));
@@ -294,6 +304,7 @@ fn dossier_is_scoped_and_not_found_for_unknown_or_foreign_claims() {
             person_id: PersonId("sam".into()),
             claim_id: claim_id.clone(),
             limit: 10,
+            enabled_features: Vec::new(),
         }),
         Err(Error::NotFound)
     ));
@@ -303,6 +314,7 @@ fn dossier_is_scoped_and_not_found_for_unknown_or_foreign_claims() {
             person_id: PersonId("other".into()),
             claim_id,
             limit: 10,
+            enabled_features: Vec::new(),
         }),
         Err(Error::NotFound)
     ));
@@ -535,6 +547,7 @@ fn temporal_compare_honors_scope_exact_identifiers_and_bounds() {
                 from: point.clone(),
                 to: point.clone(),
                 limit: 10,
+                enabled_features: Vec::new(),
             })
             .unwrap();
         assert!(scoped.from.beliefs.is_empty());
@@ -549,6 +562,7 @@ fn temporal_compare_honors_scope_exact_identifiers_and_bounds() {
             from: point.clone(),
             to: point.clone(),
             limit: 10,
+            enabled_features: Vec::new(),
         })
         .unwrap();
     assert!(other_predicate.from.beliefs.is_empty());
@@ -561,6 +575,7 @@ fn temporal_compare_honors_scope_exact_identifiers_and_bounds() {
             from: point.clone(),
             to: point,
             limit: 10,
+            enabled_features: Vec::new(),
         }),
         Err(Error::Invalid(_))
     ));
@@ -593,4 +608,288 @@ fn temporal_compare_exposes_the_late_link_limitation() {
     );
     assert_eq!(snapshot.limitations.len(), 1);
     assert!(snapshot.limitations[0].contains("no recorded timestamp"));
+}
+
+#[test]
+fn dossier_hides_retracted_claims_after_deleting_their_only_support() {
+    let mut db = database();
+    let remembered = db.remember(remember("a", "sam", "Acme")).unwrap();
+    let claim_id = remembered.claim_id.unwrap();
+    db.delete_source(DeleteInput {
+        tenant_id: TenantId("a".into()),
+        person_id: PersonId("sam".into()),
+        source_id: remembered.source_id,
+        deleted_at: 11,
+    })
+    .unwrap();
+    assert!(matches!(
+        db.evidence_dossier(EvidenceDossierInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id,
+            limit: 10,
+            enabled_features: Vec::new(),
+        }),
+        Err(Error::NotFound)
+    ));
+    let point = TemporalQuery {
+        valid_at: 5,
+        recorded_at: 12,
+    };
+    let result = compare(&db, point.clone(), point, 10);
+    assert!(result.from.beliefs.is_empty());
+    assert!(result.to.beliefs.is_empty());
+}
+
+#[test]
+fn dossier_hides_superseded_claim_without_visible_support() {
+    let mut db = database();
+    let mut first = remember("a", "sam", "Acme");
+    first.captured_at = 0;
+    first.recorded_at = 10;
+    first.claim.as_mut().unwrap().valid_from = 0;
+    let remembered = db.remember(first).unwrap();
+    let old_claim_id = remembered.claim_id.unwrap();
+    let corrected = db
+        .correct(CorrectInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id: old_claim_id.clone(),
+            text: "Sam works at Beta".into(),
+            value: "Beta".into(),
+            valid_at: 15,
+            recorded_at: 20,
+        })
+        .unwrap();
+    db.delete_source(DeleteInput {
+        tenant_id: TenantId("a".into()),
+        person_id: PersonId("sam".into()),
+        source_id: remembered.source_id,
+        deleted_at: 21,
+    })
+    .unwrap();
+    assert!(matches!(
+        db.evidence_dossier(EvidenceDossierInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id: old_claim_id.clone(),
+            limit: 10,
+            enabled_features: Vec::new(),
+        }),
+        Err(Error::NotFound)
+    ));
+    let new = dossier(&db, &corrected.claim_id, 10);
+    assert_eq!(new.replaces, Some(old_claim_id));
+    assert!(new.complete);
+}
+
+#[test]
+fn feature_flags_gate_dossiers_and_temporal_compare() {
+    let mut db = database();
+    let mut input = remember("a", "sam", "alpha");
+    input.feature_flag = Some("personality".into());
+    let flagged = db.remember(input).unwrap();
+    let claim_id = flagged.claim_id.unwrap();
+    assert!(matches!(
+        db.evidence_dossier(EvidenceDossierInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id: claim_id.clone(),
+            limit: 10,
+            enabled_features: Vec::new(),
+        }),
+        Err(Error::NotFound)
+    ));
+    let visible_dossier = db
+        .evidence_dossier(EvidenceDossierInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id,
+            limit: 10,
+            enabled_features: vec!["personality".into()],
+        })
+        .unwrap();
+    assert_eq!(visible_dossier.supports.len(), 1);
+    assert_eq!(visible_dossier.supports[0].quote, "Sam works at alpha");
+
+    let point = TemporalQuery {
+        valid_at: 10,
+        recorded_at: 10,
+    };
+    let hidden = compare(&db, point.clone(), point.clone(), 10);
+    assert!(hidden.from.beliefs.is_empty());
+    assert!(hidden.to.beliefs.is_empty());
+    let visible = db
+        .temporal_compare(TemporalCompareInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            subject: "Sam".into(),
+            predicate: "employer".into(),
+            from: point.clone(),
+            to: point,
+            limit: 10,
+            enabled_features: vec!["personality".into()],
+        })
+        .unwrap();
+    assert_eq!(visible.to.beliefs.len(), 1);
+    assert_eq!(
+        visible.to.beliefs[0].support_evidence_ids,
+        vec![flagged.evidence_id]
+    );
+
+    let other_claim = db
+        .remember(remember("a", "sam", "Gamma"))
+        .unwrap()
+        .claim_id
+        .unwrap();
+    let mut contradiction = remember_raw("a", "sam", "Hidden contradiction");
+    contradiction.feature_flag = Some("personality".into());
+    let flagged_contradiction = db.remember(contradiction).unwrap();
+    link(
+        &mut db,
+        &other_claim,
+        &flagged_contradiction.evidence_id,
+        EvidenceRelation::Contradicts,
+        5_000,
+    );
+    let gated = dossier(&db, &other_claim, 10);
+    assert!(gated.contradictions.is_empty());
+    assert!(!gated.contested);
+    assert!(gated.complete);
+    let ungated = db
+        .evidence_dossier(EvidenceDossierInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id: other_claim,
+            limit: 10,
+            enabled_features: vec!["personality".into()],
+        })
+        .unwrap();
+    assert_eq!(ungated.contradictions.len(), 1);
+    assert!(ungated.contested);
+    assert!(ungated.complete);
+}
+
+#[test]
+fn temporal_compare_filters_evidence_and_sources_by_time() {
+    let mut db = database();
+    let mut base = remember("a", "sam", "Acme");
+    base.captured_at = 0;
+    base.recorded_at = 10;
+    base.claim.as_mut().unwrap().valid_from = 0;
+    let remembered = db.remember(base).unwrap();
+    let claim_id = remembered.claim_id.unwrap();
+    let mut later = remember_raw("a", "sam", "Later supporting note");
+    later.captured_at = 30;
+    later.recorded_at = 30;
+    let later_evidence = db.remember(later).unwrap();
+    link(
+        &mut db,
+        &claim_id,
+        &later_evidence.evidence_id,
+        EvidenceRelation::Supports,
+        5_000,
+    );
+    let early_point = TemporalQuery {
+        valid_at: 5,
+        recorded_at: 15,
+    };
+    let early = compare(&db, early_point.clone(), early_point, 10);
+    assert_eq!(early.from.beliefs.len(), 1);
+    assert_eq!(
+        early.from.beliefs[0].support_evidence_ids,
+        vec![remembered.evidence_id.clone()]
+    );
+    let late_point = TemporalQuery {
+        valid_at: 35,
+        recorded_at: 35,
+    };
+    let late = compare(&db, late_point.clone(), late_point, 10);
+    let mut ids = late.from.beliefs[0].support_evidence_ids.clone();
+    ids.sort();
+    let mut expected = vec![remembered.evidence_id, later_evidence.evidence_id];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    let mut other_db = database();
+    let mut observed = remember("a", "sam", "Observed later");
+    observed.captured_at = 20;
+    observed.recorded_at = 20;
+    observed.claim.as_mut().unwrap().valid_from = 0;
+    other_db.remember(observed).unwrap();
+    let hidden = TemporalQuery {
+        valid_at: 5,
+        recorded_at: 25,
+    };
+    let hidden_result = compare(&other_db, hidden.clone(), hidden, 10);
+    assert!(hidden_result.from.beliefs.is_empty());
+    let shown = TemporalQuery {
+        valid_at: 21,
+        recorded_at: 25,
+    };
+    let shown_result = compare(&other_db, shown.clone(), shown, 10);
+    assert_eq!(shown_result.from.beliefs.len(), 1);
+}
+
+#[test]
+fn temporal_compare_returns_newest_recorded_claims_first() {
+    let mut db = database();
+    let mut old = remember("a", "sam", "Old");
+    old.captured_at = 0;
+    old.recorded_at = 5;
+    old.claim.as_mut().unwrap().valid_from = 0;
+    db.remember(old).unwrap();
+    let mut new = remember("a", "sam", "New");
+    new.captured_at = 50;
+    new.recorded_at = 50;
+    new.claim.as_mut().unwrap().valid_from = 0;
+    let new_claim = db.remember(new).unwrap().claim_id.unwrap();
+    let point = TemporalQuery {
+        valid_at: 60,
+        recorded_at: 60,
+    };
+    let result = compare(&db, point.clone(), point, 1);
+    assert_eq!(result.from.beliefs.len(), 1);
+    assert_eq!(result.from.beliefs[0].claim.id, new_claim);
+    assert_eq!(result.from.beliefs[0].claim.value, "New");
+    assert!(result.from.truncated);
+    assert!(result.to.truncated);
+    assert!(!result.complete);
+}
+
+#[test]
+fn dossier_and_comparison_reject_oversized_read_pages() {
+    let mut db = database();
+    let mut input = remember("a", "sam", "Acme");
+    input.claim.as_mut().unwrap().value = "v".repeat(1_000_000);
+    let claim_id = db.remember(input).unwrap().claim_id.unwrap();
+    let dossier_error = db
+        .evidence_dossier(EvidenceDossierInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id,
+            limit: 10,
+            enabled_features: Vec::new(),
+        })
+        .unwrap_err();
+    assert!(matches!(dossier_error, Error::Invalid(_)));
+    assert!(dossier_error.to_string().contains("read page limit"));
+    let point = TemporalQuery {
+        valid_at: 10,
+        recorded_at: 10,
+    };
+    let comparison_error = db
+        .temporal_compare(TemporalCompareInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            subject: "Sam".into(),
+            predicate: "employer".into(),
+            from: point.clone(),
+            to: point,
+            limit: 10,
+            enabled_features: Vec::new(),
+        })
+        .unwrap_err();
+    assert!(matches!(comparison_error, Error::Invalid(_)));
+    assert!(comparison_error.to_string().contains("read page limit"));
 }

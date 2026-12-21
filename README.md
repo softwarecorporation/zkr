@@ -59,26 +59,34 @@ printf '%s' '{"tenant_id":"local","person_id":"me","summary":"Rollout is Friday.
 ## Evidence dossiers and temporal comparison
 
 `evidence-dossier` reads one scoped claim together with its visible supporting and
-contradicting evidence links. Each link carries the evidence and source IDs, source
-revision, relation, confidence basis points, a quote capped at the same 4096 UTF-8
-bytes as retrieval excerpts, recorded time, source kind, and source capture and
-record times. The response also returns `superseded_by` and `replaces` correction
-links, `contested` when a visible contradiction exists, and `complete` with `gaps`
-when results are incomplete. `limit` (default 10, maximum 100) bounds `supports`
-and `contradictions` separately. Deleted evidence and evidence from deleted
-sources never appear; their count is reported only as an incompleteness gap. A
+contradicting evidence links. The claim must not be retracted and must have at
+least one visible supporting link; deleted or retracted claims return `record not
+found`. Each link carries the evidence and source IDs, source revision, relation,
+confidence basis points, a quote capped at the same 4096 UTF-8 bytes as retrieval
+excerpts with `quote_truncated` when cut, recorded time, source kind, and source
+capture and record times. The response also returns `superseded_by` and `replaces`
+correction links, `contested` when a visible contradiction exists, and `complete`
+with `gaps` when results are incomplete. `limit` (default 10, maximum 100) bounds
+`supports` and `contradictions` separately, ordered by evidence ID. Deleted
+evidence and evidence from deleted sources never appear; their count is reported
+only as an incompleteness gap. Feature-flagged sources appear only when listed in
+`enabled_features` (default empty), and gated links are omitted without a gap. A
 dossier read changes no claim state, records no exposure statistics, and does not
 adjudicate contradictions.
 
 `temporal-compare` compares beliefs for one exact `(subject, predicate)` at two
-`(valid_at, recorded_at)` points. Each snapshot lists the claims whose valid and
+`(valid_at, recorded_at)` points. Each snapshot lists up to `limit` claims
+(default 10, maximum 100, newest recorded first then claim ID) whose valid and
 recorded intervals contain that point, with status `accepted` or `superseded`,
 processing state `processed`, and at least one visible supporting evidence link.
-Evidence IDs in a snapshot are filtered by source and evidence timestamps. The
-response reports claim IDs and evidence IDs gained or lost, `complete` and `gaps`
-for limit truncation, and a `limitations` entry because claim-evidence links carry
-no recorded timestamp: a later link to older evidence can appear in an earlier
-snapshot. Both commands are read-only, scoped by tenant and person, and do not filter optional source feature flags.
+Evidence IDs in a snapshot are filtered by source and evidence timestamps, and
+source feature flags use the same `enabled_features` rule. The response reports
+claim IDs and evidence IDs gained or lost, per-snapshot `truncated` flags,
+`complete` and `gaps` for limit truncation, and a `limitations` entry because
+claim-evidence links carry no recorded timestamp: a later link to older evidence
+can appear in an earlier snapshot. Both commands are read-only and scoped by
+tenant and person; responses over the 1,000,000-byte read page limit fail
+explicitly instead of returning a truncated view.
 
 ## Agent plugins
 

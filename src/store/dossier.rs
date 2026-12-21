@@ -1,4 +1,4 @@
-use super::retrieval::bounded_excerpt;
+use super::retrieval::{MAX_EXCERPT_BYTES, bounded_excerpt};
 use super::*;
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
@@ -13,11 +13,14 @@ pub struct EvidenceDossierInput {
     pub claim_id: ClaimId,
     #[serde(default = "default_limit")]
     pub limit: u32,
+    #[serde(default)]
+    pub enabled_features: Vec<String>,
 }
 
 /// One visible evidence link in a claim dossier.
 ///
-/// Quotes are bounded to the same 4096 UTF-8 byte cap as retrieval excerpts.
+/// Quotes are bounded to the same 4096 UTF-8 byte cap as retrieval excerpts and
+/// report `quote_truncated` when cut.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DossierEvidence {
     pub evidence_id: EvidenceId,
@@ -26,17 +29,21 @@ pub struct DossierEvidence {
     pub relation: EvidenceRelation,
     pub confidence_basis_points: u16,
     pub quote: String,
+    pub quote_truncated: bool,
     pub recorded_at: Timestamp,
     pub source_kind: SourceKind,
     pub source_captured_at: Timestamp,
     pub source_recorded_at: Timestamp,
 }
 
-/// Bounded evidence view for one claim.
+/// Bounded evidence view for one non-retracted claim with visible support.
 ///
-/// Deleted evidence and evidence from deleted sources are never returned; their
-/// count appears only as an incompleteness gap. `limit` caps each of the
-/// `supports` and `contradictions` lists independently.
+/// Deleted evidence, evidence from deleted sources, and feature-gated sources not
+/// listed in `enabled_features` are never returned. Deleted links appear only as
+/// an incompleteness gap; feature-gated links are omitted without a gap. `limit`
+/// (default 10, maximum 100) caps each of `supports` and `contradictions`
+/// independently, ordered by evidence ID. Responses over the 1,000,000-byte read
+/// page limit fail explicitly.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct EvidenceDossier {
     pub claim: Claim,
@@ -61,6 +68,8 @@ pub struct TemporalCompareInput {
     pub to: TemporalQuery,
     #[serde(default = "default_limit")]
     pub limit: u32,
+    #[serde(default)]
+    pub enabled_features: Vec<String>,
 }
 
 /// One claim visible at a bitemporal point with its visible evidence IDs.
@@ -105,12 +114,19 @@ impl MemoryDb {
     pub fn evidence_dossier(&self, input: EvidenceDossierInput) -> Result<EvidenceDossier> {
         require_scope(&input.tenant_id, &input.person_id)?;
         let limit = bounded_limit(input.limit);
-        let claim = self.read_claim(&input.tenant_id, &input.person_id, &input.claim_id)?;
+        let features_json = serde_json::to_string(&input.enabled_features)?;
+        let claim = self.read_claim(
+            &input.tenant_id,
+            &input.person_id,
+            &input.claim_id,
+            &features_json,
+        )?;
         let (supports, supports_truncated) = self.dossier_evidence(
             &input.tenant_id,
             &input.person_id,
             &input.claim_id,
             &EvidenceRelation::Supports,
+            &features_json,
             limit,
         )?;
         let (contradictions, contradictions_truncated) = self.dossier_evidence(
@@ -118,6 +134,7 @@ impl MemoryDb {
             &input.person_id,
             &input.claim_id,
             &EvidenceRelation::Contradicts,
+            &features_json,
             limit,
         )?;
         let superseded_by =
@@ -129,11 +146,13 @@ impl MemoryDb {
              JOIN evidence e ON e.id = ce.evidence_id AND e.tenant_id = ce.tenant_id AND e.person_id = ce.person_id
              JOIN sources s ON s.id = e.source_id AND s.tenant_id = e.tenant_id AND s.person_id = e.person_id
              WHERE ce.tenant_id = ?1 AND ce.person_id = ?2 AND ce.claim_id = ?3
-               AND (e.deleted_at IS NOT NULL OR s.deleted_at IS NOT NULL)",
+               AND (e.deleted_at IS NOT NULL OR s.deleted_at IS NOT NULL)
+               AND (s.feature_flag IS NULL OR s.feature_flag IN (SELECT value FROM json_each(?4)))",
             params![
                 input.tenant_id.0,
                 input.person_id.0,
-                input.claim_id.0
+                input.claim_id.0,
+                features_json
             ],
             |row| row.get(0),
         )?;
@@ -149,7 +168,7 @@ impl MemoryDb {
                 "{unavailable} linked evidence record(s) are unavailable because their source or evidence was deleted"
             ));
         }
-        Ok(EvidenceDossier {
+        let dossier = EvidenceDossier {
             claim,
             superseded_by,
             replaces,
@@ -158,28 +177,35 @@ impl MemoryDb {
             supports,
             contradictions,
             gaps,
-        })
+        };
+        enforce_read_page_limit("evidence dossier", &dossier)?;
+        Ok(dossier)
     }
 
     /// Compare what was believed under one exact `(subject, predicate)` at two
     /// bitemporal points.
     ///
     /// Read-only and bounded. Claims use the same historical visibility rule as
-    /// `search` with `as_of`: accepted or superseded, processed, and their valid
-    /// and recorded intervals contain the requested point, with at least one
-    /// visible supporting evidence link. Evidence IDs are filtered by source and
-    /// evidence timestamps because links carry no recorded timestamp.
+    /// `search` with `as_of`: accepted or superseded, processed, their valid and
+    /// recorded intervals contain the requested point, at least one visible
+    /// supporting evidence link exists, and source feature flags require
+    /// `enabled_features`. Snapshots are ordered newest recorded first. Evidence
+    /// IDs are filtered by source and evidence timestamps because links carry no
+    /// recorded timestamp. Responses over the 1,000,000-byte read page limit fail
+    /// explicitly.
     pub fn temporal_compare(&self, input: TemporalCompareInput) -> Result<TemporalComparison> {
         require_scope(&input.tenant_id, &input.person_id)?;
         require_text("subject", &input.subject)?;
         require_text("predicate", &input.predicate)?;
         let limit = bounded_limit(input.limit);
+        let features_json = serde_json::to_string(&input.enabled_features)?;
         let (from, mut gaps) = self.temporal_snapshot(
             &input.tenant_id,
             &input.person_id,
             &input.subject,
             &input.predicate,
             &input.from,
+            &features_json,
             limit,
             "from",
         )?;
@@ -189,6 +215,7 @@ impl MemoryDb {
             &input.subject,
             &input.predicate,
             &input.to,
+            &features_json,
             limit,
             "to",
         )?;
@@ -225,7 +252,7 @@ impl MemoryDb {
                     .cloned()
             })
             .collect::<BTreeSet<_>>();
-        Ok(TemporalComparison {
+        let comparison = TemporalComparison {
             subject: input.subject,
             predicate: input.predicate,
             gained_claims: to_claims.difference(&from_claims).cloned().collect(),
@@ -237,7 +264,9 @@ impl MemoryDb {
             limitations: vec![LINK_TIME_LIMITATION.to_owned()],
             from,
             to,
-        })
+        };
+        enforce_read_page_limit("temporal comparison", &comparison)?;
+        Ok(comparison)
     }
 
     fn read_claim(
@@ -245,23 +274,39 @@ impl MemoryDb {
         tenant_id: &TenantId,
         person_id: &PersonId,
         claim_id: &ClaimId,
+        features_json: &str,
     ) -> Result<Claim> {
         self.connection
             .query_row(
-                "SELECT subject, predicate, value, kind, valid_from, valid_until, recorded_from, recorded_until, status, tier, processing_state FROM claims WHERE id = ?1 AND tenant_id = ?2 AND person_id = ?3",
-                params![claim_id.0, tenant_id.0, person_id.0],
+                "SELECT c.subject, c.predicate, c.value, c.kind, c.valid_from, c.valid_until, c.recorded_from, c.recorded_until, c.status, c.tier, c.processing_state
+                 FROM claims c
+                 WHERE c.id = ?1 AND c.tenant_id = ?2 AND c.person_id = ?3
+                   AND c.status IN ('accepted', 'superseded')
+                   AND EXISTS (
+                       SELECT 1
+                       FROM claim_evidence ce
+                       JOIN evidence e ON e.id = ce.evidence_id AND e.tenant_id = ce.tenant_id AND e.person_id = ce.person_id
+                       JOIN sources s ON s.id = e.source_id AND s.tenant_id = e.tenant_id AND s.person_id = e.person_id
+                       WHERE ce.claim_id = c.id AND ce.tenant_id = c.tenant_id AND ce.person_id = c.person_id
+                         AND ce.relation = '\"supports\"'
+                         AND e.deleted_at IS NULL AND s.deleted_at IS NULL
+                         AND (s.feature_flag IS NULL OR s.feature_flag IN (SELECT value FROM json_each(?4)))
+                   )",
+                params![claim_id.0, tenant_id.0, person_id.0, features_json],
                 |row| decode_claim_row(row, claim_id.clone(), tenant_id, person_id),
             )
             .optional()?
             .ok_or(Error::NotFound)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dossier_evidence(
         &self,
         tenant_id: &TenantId,
         person_id: &PersonId,
         claim_id: &ClaimId,
         relation: &EvidenceRelation,
+        features_json: &str,
         limit: u32,
     ) -> Result<(Vec<DossierEvidence>, bool)> {
         let relation_json = serde_json::to_string(relation)?;
@@ -272,8 +317,9 @@ impl MemoryDb {
              JOIN sources s ON s.id = e.source_id AND s.tenant_id = e.tenant_id AND s.person_id = e.person_id
              WHERE ce.tenant_id = ?1 AND ce.person_id = ?2 AND ce.claim_id = ?3 AND ce.relation = ?4
                AND e.deleted_at IS NULL AND s.deleted_at IS NULL
+               AND (s.feature_flag IS NULL OR s.feature_flag IN (SELECT value FROM json_each(?5)))
              ORDER BY ce.evidence_id
-             LIMIT ?5",
+             LIMIT ?6",
         )?;
         let rows = statement.query_map(
             params![
@@ -281,17 +327,21 @@ impl MemoryDb {
                 person_id.0,
                 claim_id.0,
                 relation_json,
+                features_json,
                 i64::from(limit) + 1
             ],
             |row| {
                 let kind: String = row.get(6)?;
+                let full_quote: String = row.get(4)?;
+                let quote_truncated = full_quote.len() > MAX_EXCERPT_BYTES;
                 Ok(DossierEvidence {
                     evidence_id: EvidenceId(row.get(0)?),
                     source_id: SourceId(row.get(1)?),
                     source_revision: row.get(2)?,
                     relation: relation.clone(),
                     confidence_basis_points: row.get(3)?,
-                    quote: bounded_excerpt(row.get(4)?),
+                    quote: bounded_excerpt(full_quote),
+                    quote_truncated,
                     recorded_at: row.get(5)?,
                     source_kind: serde_json::from_str(&kind).map_err(sql_json_error)?,
                     source_captured_at: row.get(7)?,
@@ -347,6 +397,7 @@ impl MemoryDb {
         subject: &str,
         predicate: &str,
         query: &TemporalQuery,
+        features_json: &str,
         limit: u32,
         label: &str,
     ) -> Result<(TemporalSnapshot, Vec<String>)> {
@@ -367,9 +418,10 @@ impl MemoryDb {
                      AND ce.relation = '\"supports\"'
                      AND e.deleted_at IS NULL AND e.recorded_at <= ?6
                      AND s.deleted_at IS NULL AND s.captured_at <= ?5 AND s.recorded_at <= ?6
+                     AND (s.feature_flag IS NULL OR s.feature_flag IN (SELECT value FROM json_each(?7)))
                )
-             ORDER BY c.recorded_from ASC, c.id ASC
-             LIMIT ?7",
+             ORDER BY c.recorded_from DESC, c.id ASC
+             LIMIT ?8",
         )?;
         let rows = statement.query_map(
             params![
@@ -379,6 +431,7 @@ impl MemoryDb {
                 predicate,
                 query.valid_at,
                 query.recorded_at,
+                features_json,
                 i64::from(limit) + 1
             ],
             |row| {
@@ -404,6 +457,7 @@ impl MemoryDb {
                 &claim.id,
                 query,
                 &EvidenceRelation::Supports,
+                features_json,
                 limit,
             )?;
             let (contradiction_evidence_ids, contradiction_truncated) = self
@@ -413,6 +467,7 @@ impl MemoryDb {
                     &claim.id,
                     query,
                     &EvidenceRelation::Contradicts,
+                    features_json,
                     limit,
                 )?;
             evidence_truncated |= support_truncated || contradiction_truncated;
@@ -438,6 +493,7 @@ impl MemoryDb {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn temporal_evidence_ids(
         &self,
         tenant_id: &TenantId,
@@ -445,6 +501,7 @@ impl MemoryDb {
         claim_id: &ClaimId,
         query: &TemporalQuery,
         relation: &EvidenceRelation,
+        features_json: &str,
         limit: u32,
     ) -> Result<(Vec<EvidenceId>, bool)> {
         let relation_json = serde_json::to_string(relation)?;
@@ -456,8 +513,9 @@ impl MemoryDb {
              WHERE ce.tenant_id = ?1 AND ce.person_id = ?2 AND ce.claim_id = ?3 AND ce.relation = ?4
                AND e.deleted_at IS NULL AND e.recorded_at <= ?5
                AND s.deleted_at IS NULL AND s.captured_at <= ?6 AND s.recorded_at <= ?5
+               AND (s.feature_flag IS NULL OR s.feature_flag IN (SELECT value FROM json_each(?7)))
              ORDER BY ce.evidence_id
-             LIMIT ?7",
+             LIMIT ?8",
         )?;
         let rows = statement.query_map(
             params![
@@ -467,6 +525,7 @@ impl MemoryDb {
                 relation_json,
                 query.recorded_at,
                 query.valid_at,
+                features_json,
                 i64::from(limit) + 1
             ],
             |row| Ok(EvidenceId(row.get(0)?)),
@@ -476,6 +535,16 @@ impl MemoryDb {
         ids.truncate(limit as usize);
         Ok((ids, truncated))
     }
+}
+
+fn enforce_read_page_limit<T: Serialize>(label: &str, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?.len();
+    if bytes > MAX_READ_PAGE_BYTES {
+        return Err(Error::Invalid(format!(
+            "{label} exceeds the {MAX_READ_PAGE_BYTES}-byte read page limit"
+        )));
+    }
+    Ok(())
 }
 
 fn decode_claim_row(
