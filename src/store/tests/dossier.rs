@@ -81,8 +81,8 @@ fn dossier_lists_visible_support_contradiction_and_metadata() {
     let dossier = dossier(&db, &claim_id, 0);
     assert_eq!(dossier.claim.id, claim_id);
     assert_eq!(dossier.claim.value, "Acme");
-    assert_eq!(dossier.superseded_by, None);
-    assert_eq!(dossier.replaces, None);
+    assert!(dossier.superseded_by.is_empty());
+    assert!(dossier.replaces.is_empty());
     assert!(dossier.contested);
     assert!(dossier.complete);
     assert!(dossier.gaps.is_empty());
@@ -153,8 +153,8 @@ fn dossier_reports_correction_lineage_without_changing_claims() {
     assert_eq!(old.claim.status, ClaimStatus::Superseded);
     assert_eq!(old.claim.valid_time.until, Some(15));
     assert_eq!(old.claim.recorded_time.until, Some(20));
-    assert_eq!(old.superseded_by, Some(corrected.claim_id.clone()));
-    assert_eq!(old.replaces, None);
+    assert_eq!(old.superseded_by, vec![corrected.claim_id.clone()]);
+    assert!(old.replaces.is_empty());
     assert_eq!(old.supports.len(), 1);
     assert!(old.contradictions.is_empty());
     assert!(!old.contested);
@@ -163,8 +163,8 @@ fn dossier_reports_correction_lineage_without_changing_claims() {
     let new = dossier(&db, &corrected.claim_id, 10);
     assert_eq!(new.claim.status, ClaimStatus::Accepted);
     assert_eq!(new.claim.value, "Beta");
-    assert_eq!(new.superseded_by, None);
-    assert_eq!(new.replaces, Some(old_claim_id));
+    assert!(new.superseded_by.is_empty());
+    assert_eq!(new.replaces, vec![old_claim_id]);
     assert_eq!(new.supports.len(), 1);
     assert_eq!(new.supports[0].evidence_id, corrected.evidence_id);
     assert_eq!(new.supports[0].quote, "Sam works at Beta");
@@ -679,7 +679,7 @@ fn dossier_hides_superseded_claim_without_visible_support() {
         Err(Error::NotFound)
     ));
     let new = dossier(&db, &corrected.claim_id, 10);
-    assert_eq!(new.replaces, Some(old_claim_id));
+    assert_eq!(new.replaces, vec![old_claim_id]);
     assert!(new.complete);
 }
 
@@ -892,4 +892,286 @@ fn dossier_and_comparison_reject_oversized_read_pages() {
         .unwrap_err();
     assert!(matches!(comparison_error, Error::Invalid(_)));
     assert!(comparison_error.to_string().contains("read page limit"));
+}
+
+#[test]
+fn temporal_compare_diffs_use_full_sets_when_snapshot_is_truncated() {
+    let mut db = database();
+    let mut first = remember("a", "sam", "Acme");
+    first.captured_at = 0;
+    first.recorded_at = 10;
+    first.claim.as_mut().unwrap().valid_from = 0;
+    let first_remembered = db.remember(first).unwrap();
+    let first_claim = first_remembered.claim_id.unwrap();
+    let mut second = remember("a", "sam", "Initech");
+    second.captured_at = 0;
+    second.recorded_at = 11;
+    second.claim.as_mut().unwrap().valid_from = 0;
+    let second_remembered = db.remember(second).unwrap();
+    let second_claim = second_remembered.claim_id.unwrap();
+    let corrected = db
+        .correct(CorrectInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id: first_claim.clone(),
+            text: "Sam works at Beta".into(),
+            value: "Beta".into(),
+            valid_at: 15,
+            recorded_at: 20,
+        })
+        .unwrap();
+
+    let result = compare(
+        &db,
+        TemporalQuery {
+            valid_at: 5,
+            recorded_at: 12,
+        },
+        TemporalQuery {
+            valid_at: 16,
+            recorded_at: 25,
+        },
+        1,
+    );
+    assert_eq!(result.from.beliefs.len(), 1);
+    assert_eq!(result.from.beliefs[0].claim.id, second_claim);
+    assert_eq!(result.to.beliefs.len(), 1);
+    assert_eq!(result.to.beliefs[0].claim.id, corrected.claim_id);
+    assert!(result.from.truncated);
+    assert!(result.to.truncated);
+    assert!(!result.complete);
+    assert_eq!(result.gained_claims, vec![corrected.claim_id.clone()]);
+    assert_eq!(result.lost_claims, vec![first_claim]);
+    assert!(!result.lost_claims.contains(&second_claim));
+    assert_eq!(result.evidence_gained, vec![corrected.evidence_id]);
+    assert_eq!(result.evidence_lost, vec![first_remembered.evidence_id]);
+    assert!(
+        !result
+            .evidence_lost
+            .contains(&second_remembered.evidence_id)
+    );
+}
+
+#[test]
+fn dossier_lists_all_competing_correction_rows() {
+    let mut db = database();
+    let mut first = remember("a", "sam", "Acme");
+    first.captured_at = 0;
+    first.recorded_at = 10;
+    first.claim.as_mut().unwrap().valid_from = 0;
+    let old_claim_id = db.remember(first).unwrap().claim_id.unwrap();
+    let first_correction = db
+        .correct(CorrectInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id: old_claim_id.clone(),
+            text: "Sam works at Beta".into(),
+            value: "Beta".into(),
+            valid_at: 15,
+            recorded_at: 20,
+        })
+        .unwrap();
+    let mut competing = remember("a", "sam", "Gamma");
+    competing.captured_at = 15;
+    competing.recorded_at = 21;
+    competing.claim.as_mut().unwrap().valid_from = 15;
+    let competing = db.remember(competing).unwrap();
+    let competing_claim_id = competing.claim_id.unwrap();
+    db.connection
+        .execute(
+            "INSERT INTO corrections(tenant_id, person_id, superseded_claim_id, claim_id, source_id, evidence_id, valid_at, recorded_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "a",
+                "sam",
+                old_claim_id.0,
+                competing_claim_id.0,
+                competing.source_id.0,
+                competing.evidence_id.0,
+                15,
+                21
+            ],
+        )
+        .unwrap();
+
+    let lineage = dossier(&db, &old_claim_id, 10);
+    assert_eq!(lineage.superseded_by.len(), 2);
+    assert!(lineage.superseded_by.contains(&first_correction.claim_id));
+    assert!(lineage.superseded_by.contains(&competing_claim_id));
+    assert!(lineage.replaces.is_empty());
+    assert!(lineage.complete);
+    assert!(lineage.gaps.is_empty());
+    assert_eq!(
+        dossier(&db, &first_correction.claim_id, 10).replaces,
+        vec![old_claim_id.clone()]
+    );
+    assert_eq!(
+        dossier(&db, &competing_claim_id, 10).replaces,
+        vec![old_claim_id]
+    );
+}
+
+#[test]
+fn dossier_is_an_evidence_view_for_pending_and_archived_claims() {
+    let mut db = database();
+    let mut pending = remember("a", "sam", "Pending");
+    let claim = pending.claim.as_mut().unwrap();
+    claim.tier = MemoryTier::ShortTerm;
+    claim.processing_state = MemoryProcessingState::Pending;
+    let pending_claim_id = db.remember(pending).unwrap().claim_id.unwrap();
+    let pending_dossier = dossier(&db, &pending_claim_id, 10);
+    assert_eq!(pending_dossier.claim.tier, MemoryTier::ShortTerm);
+    assert_eq!(
+        pending_dossier.claim.processing_state,
+        MemoryProcessingState::Pending
+    );
+    assert_eq!(pending_dossier.supports.len(), 1);
+    assert!(matches!(
+        db.get(GetInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            target: EmbeddingTarget::Claim(pending_claim_id),
+        }),
+        Err(Error::NotFound)
+    ));
+
+    let archived_claim_id = db
+        .remember(remember("a", "sam", "Archived"))
+        .unwrap()
+        .claim_id
+        .unwrap();
+    db.archive(ArchiveInput {
+        tenant_id: TenantId("a".into()),
+        person_id: PersonId("sam".into()),
+        claim_id: archived_claim_id.clone(),
+        recorded_at: 20,
+    })
+    .unwrap();
+    let archived_dossier = dossier(&db, &archived_claim_id, 10);
+    assert_eq!(archived_dossier.claim.tier, MemoryTier::Archive);
+    assert_eq!(archived_dossier.supports.len(), 1);
+    assert!(matches!(
+        db.get(GetInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            target: EmbeddingTarget::Claim(archived_claim_id),
+        }),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
+fn dossier_reports_deleted_support_with_remaining_live_support() {
+    let mut db = database();
+    let remembered = db.remember(remember("a", "sam", "Acme")).unwrap();
+    let claim_id = remembered.claim_id.unwrap();
+    let live_support = db
+        .remember(remember_raw("a", "sam", "Second supporting note"))
+        .unwrap();
+    link(
+        &mut db,
+        &claim_id,
+        &live_support.evidence_id,
+        EvidenceRelation::Supports,
+        5_000,
+    );
+    db.delete_source(DeleteInput {
+        tenant_id: TenantId("a".into()),
+        person_id: PersonId("sam".into()),
+        source_id: remembered.source_id,
+        deleted_at: 11,
+    })
+    .unwrap();
+    let result = dossier(&db, &claim_id, 10);
+    assert_eq!(result.claim.status, ClaimStatus::Accepted);
+    assert_eq!(result.supports.len(), 1);
+    assert_eq!(result.supports[0].evidence_id, live_support.evidence_id);
+    assert!(!result.complete);
+    assert_eq!(result.gaps.len(), 1);
+    assert!(result.gaps[0].contains("1 linked evidence record(s) are unavailable"));
+}
+
+#[test]
+fn temporal_compare_handles_half_open_time_boundaries() {
+    let mut db = database();
+    let mut first = remember("a", "sam", "Acme");
+    first.captured_at = 0;
+    first.recorded_at = 10;
+    first.claim.as_mut().unwrap().valid_from = 0;
+    let old_claim_id = db.remember(first).unwrap().claim_id.unwrap();
+    let corrected = db
+        .correct(CorrectInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            claim_id: old_claim_id,
+            text: "Sam works at Beta".into(),
+            value: "Beta".into(),
+            valid_at: 15,
+            recorded_at: 20,
+        })
+        .unwrap();
+
+    let start = TemporalQuery {
+        valid_at: 0,
+        recorded_at: 10,
+    };
+    let inclusive = compare(&db, start.clone(), start, 10);
+    assert_eq!(inclusive.from.beliefs.len(), 1);
+    assert_eq!(inclusive.from.beliefs[0].claim.value, "Acme");
+    assert_eq!(inclusive.from.beliefs[0].support_evidence_ids.len(), 1);
+
+    let at_valid_end = TemporalQuery {
+        valid_at: 15,
+        recorded_at: 19,
+    };
+    let valid_end = compare(&db, at_valid_end.clone(), at_valid_end, 10);
+    assert!(valid_end.from.beliefs.is_empty());
+
+    let at_recorded_end = TemporalQuery {
+        valid_at: 14,
+        recorded_at: 20,
+    };
+    let recorded_end = compare(&db, at_recorded_end.clone(), at_recorded_end, 10);
+    assert!(recorded_end.from.beliefs.is_empty());
+
+    let at_new_start = TemporalQuery {
+        valid_at: 15,
+        recorded_at: 20,
+    };
+    let new_start = compare(&db, at_new_start.clone(), at_new_start, 10);
+    assert_eq!(new_start.from.beliefs.len(), 1);
+    assert_eq!(new_start.from.beliefs[0].claim.id, corrected.claim_id);
+    assert_eq!(new_start.from.beliefs[0].support_evidence_ids.len(), 1);
+}
+
+#[test]
+fn reads_do_not_write_claims_commits_or_exposure_statistics() {
+    let mut db = database();
+    let remembered = db.remember(remember("a", "sam", "Acme")).unwrap();
+    let claim_id = remembered.claim_id.unwrap();
+    let _ = dossier(&db, &claim_id, 10);
+    let point = TemporalQuery {
+        valid_at: 10,
+        recorded_at: 10,
+    };
+    let _ = compare(&db, point.clone(), point, 10);
+    let exposures: u64 = db
+        .connection
+        .query_row("SELECT COUNT(*) FROM retrieval_stats", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(exposures, 0);
+    let commits: u64 = db
+        .connection
+        .query_row("SELECT COUNT(*) FROM memory_commits", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(commits, 1);
+    let (status, value): (String, String) = db
+        .connection
+        .query_row(
+            "SELECT status, value FROM claims WHERE id = ?1",
+            [&claim_id.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "accepted");
+    assert_eq!(value, "Acme");
 }

@@ -58,21 +58,26 @@ printf '%s' '{"tenant_id":"local","person_id":"me","summary":"Rollout is Friday.
 
 ## Evidence dossiers and temporal comparison
 
-`evidence-dossier` reads one scoped claim together with its visible supporting and
-contradicting evidence links. The claim must not be retracted and must have at
-least one visible supporting link; deleted or retracted claims return `record not
-found`. Each link carries the evidence and source IDs, source revision, relation,
-confidence basis points, a quote capped at the same 4096 UTF-8 bytes as retrieval
-excerpts with `quote_truncated` when cut, recorded time, source kind, and source
-capture and record times. The response also returns `superseded_by` and `replaces`
-correction links, `contested` when a visible contradiction exists, and `complete`
-with `gaps` when results are incomplete. `limit` (default 10, maximum 100) bounds
-`supports` and `contradictions` separately, ordered by evidence ID. Deleted
-evidence and evidence from deleted sources never appear; their count is reported
-only as an incompleteness gap. Feature-flagged sources appear only when listed in
-`enabled_features` (default empty), and gated links are omitted without a gap. A
-dossier read changes no claim state, records no exposure statistics, and does not
-adjudicate contradictions.
+`evidence-dossier` reads one scoped non-retracted claim together with its visible
+supporting and contradicting evidence links. It is an evidence view, not a
+retrieval read: accepted or superseded claims in any tier or processing state
+(including archive, pending, and blocked) are returned when they have at least
+one visible supporting link; retracted claims and claims without visible support
+return `record not found`. Each link carries the evidence and source IDs, source
+revision, relation, confidence basis points, a quote capped at the same 4096
+UTF-8 bytes as retrieval excerpts with `quote_truncated` when cut, recorded
+time, source kind, and source capture and record times. The response also returns
+`superseded_by` and `replaces`, listing every durable correction claim ID that
+supersedes this claim or that this claim replaces (lineage may name claims that
+are not currently visible), `contested` when a visible contradiction exists, and
+`complete` with `gaps` when results are incomplete. `limit` (default 10, maximum
+100) bounds `supports` and `contradictions` separately, ordered by evidence ID.
+Deleted evidence and evidence from deleted sources never appear; deleted links
+from unflagged or enabled-feature sources are counted as an incompleteness gap.
+Feature-flagged sources appear only when listed in `enabled_features` (default
+empty), and gated links (including gated deleted links) are omitted without a
+gap. A dossier read uses one consistent database snapshot, changes no claim
+state, records no exposure statistics, and does not adjudicate contradictions.
 
 `temporal-compare` compares beliefs for one exact `(subject, predicate)` at two
 `(valid_at, recorded_at)` points. Each snapshot lists up to `limit` claims
@@ -80,12 +85,14 @@ adjudicate contradictions.
 recorded intervals contain that point, with status `accepted` or `superseded`,
 processing state `processed`, and at least one visible supporting evidence link.
 Evidence IDs in a snapshot are filtered by source and evidence timestamps, and
-source feature flags use the same `enabled_features` rule. The response reports
-claim IDs and evidence IDs gained or lost, per-snapshot `truncated` flags,
-`complete` and `gaps` for limit truncation, and a `limitations` entry because
-claim-evidence links carry no recorded timestamp: a later link to older evidence
-can appear in an earlier snapshot. Both commands are read-only and scoped by
-tenant and person; responses over the 1,000,000-byte read page limit fail
+source feature flags use the same `enabled_features` rule. `gained_claims`,
+`lost_claims`, `evidence_gained`, and `evidence_lost` are computed from the full
+matching claim and visible evidence sets at each point, independent of `limit`;
+snapshots report per-snapshot `truncated` flags, `complete`, and `gaps` for limit
+truncation. A `limitations` entry records that claim-evidence links carry no
+recorded timestamp, so a later link to older evidence can appear in an earlier
+snapshot. Both commands read one consistent database snapshot, are scoped by
+tenant and person, and responses over the 1,000,000-byte read page limit fail
 explicitly instead of returning a truncated view.
 
 ## Agent plugins

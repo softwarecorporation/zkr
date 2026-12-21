@@ -748,15 +748,15 @@ fn json_cli_reads_evidence_dossiers_and_compares_two_temporal_points() {
         json!({ "tenant_id": "tenant", "person_id": "person", "claim_id": old_claim_id }),
     );
     assert_eq!(old_dossier["claim"]["status"], "superseded");
-    assert_eq!(old_dossier["superseded_by"], new_claim_id);
-    assert!(old_dossier["replaces"].is_null());
+    assert_eq!(old_dossier["superseded_by"], json!([new_claim_id]));
+    assert_eq!(old_dossier["replaces"], json!([]));
     let new_dossier = run(
         database,
         "evidence-dossier",
         json!({ "tenant_id": "tenant", "person_id": "person", "claim_id": new_claim_id }),
     );
-    assert_eq!(new_dossier["replaces"], old_claim_id);
-    assert!(new_dossier["superseded_by"].is_null());
+    assert_eq!(new_dossier["replaces"], json!([old_claim_id]));
+    assert_eq!(new_dossier["superseded_by"], json!([]));
 
     let comparison = run(
         database,
