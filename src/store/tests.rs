@@ -79,6 +79,7 @@ fn claim_with_older_last_support() -> (MemoryDb, SourceId, ClaimId) {
 }
 
 mod apply;
+mod dossier;
 mod embeddings;
 mod export;
 mod lifecycle;

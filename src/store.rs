@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod apply;
+mod dossier;
 mod embeddings;
 mod export;
 mod lifecycle;
@@ -19,6 +20,7 @@ mod schema;
 mod summaries;
 mod utils;
 
+pub use dossier::*;
 use embeddings::*;
 pub use projects::*;
 #[cfg(test)]

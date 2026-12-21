@@ -125,42 +125,48 @@ pub(super) fn claim_records(
     person_id: &PersonId,
 ) -> Result<Vec<Claim>> {
     let mut statement = transaction.prepare(
-        "SELECT id, subject, predicate, value, kind, valid_from, valid_until, recorded_from, recorded_until, status, tier, processing_state FROM claims WHERE tenant_id = ?1 AND person_id = ?2 ORDER BY id"
+        "SELECT subject, predicate, value, kind, valid_from, valid_until, recorded_from, recorded_until, status, tier, processing_state, id FROM claims WHERE tenant_id = ?1 AND person_id = ?2 ORDER BY id"
     )?;
     statement
         .query_map(params![tenant_id.0, person_id.0], |row| {
-            let claim_id_str: String = row.get(0)?;
-            let kind: String = row.get(4)?;
-            let status: String = row.get(9)?;
-            let tier: String = row.get(10)?;
-            let processing_state: String = row.get(11)?;
-            Ok(Claim {
-                id: ClaimId(claim_id_str),
-                tenant_id: tenant_id.clone(),
-                person_id: person_id.clone(),
-                subject: row.get(1)?,
-                predicate: row.get(2)?,
-                value: row.get(3)?,
-                kind: serde_json::from_str(&format!("\"{kind}\""))
-                    .map_err(super::sql_json_error)?,
-                valid_time: crate::TimeRange {
-                    from: row.get(5)?,
-                    until: row.get(6)?,
-                },
-                recorded_time: crate::TimeRange {
-                    from: row.get(7)?,
-                    until: row.get(8)?,
-                },
-                status: serde_json::from_str(&format!("\"{status}\""))
-                    .map_err(super::sql_json_error)?,
-                tier: serde_json::from_str(&format!("\"{tier}\""))
-                    .map_err(super::sql_json_error)?,
-                processing_state: serde_json::from_str(&format!("\"{processing_state}\""))
-                    .map_err(super::sql_json_error)?,
-            })
+            let id = ClaimId(row.get::<_, String>(11)?);
+            claim_from_row(row, id, tenant_id, person_id)
         })?
         .map(|result| result.map_err(Error::from))
         .collect()
+}
+
+pub(super) fn claim_from_row(
+    row: &rusqlite::Row<'_>,
+    id: ClaimId,
+    tenant_id: &TenantId,
+    person_id: &PersonId,
+) -> rusqlite::Result<Claim> {
+    let kind: String = row.get(3)?;
+    let status: String = row.get(8)?;
+    let tier: String = row.get(9)?;
+    let processing_state: String = row.get(10)?;
+    Ok(Claim {
+        id,
+        tenant_id: tenant_id.clone(),
+        person_id: person_id.clone(),
+        subject: row.get(0)?,
+        predicate: row.get(1)?,
+        value: row.get(2)?,
+        kind: serde_json::from_str(&format!("\"{kind}\"")).map_err(super::sql_json_error)?,
+        valid_time: crate::TimeRange {
+            from: row.get(4)?,
+            until: row.get(5)?,
+        },
+        recorded_time: crate::TimeRange {
+            from: row.get(6)?,
+            until: row.get(7)?,
+        },
+        status: serde_json::from_str(&format!("\"{status}\"")).map_err(super::sql_json_error)?,
+        tier: serde_json::from_str(&format!("\"{tier}\"")).map_err(super::sql_json_error)?,
+        processing_state: serde_json::from_str(&format!("\"{processing_state}\""))
+            .map_err(super::sql_json_error)?,
+    })
 }
 
 pub(super) fn evidence_records(
@@ -264,34 +270,13 @@ pub(super) fn claim_record(
     person_id: &PersonId,
     claim_id: &ClaimId,
 ) -> Result<Claim> {
-    transaction.query_row(
-        "SELECT subject, predicate, value, kind, valid_from, valid_until, recorded_from, recorded_until, status, tier, processing_state FROM claims WHERE id = ?1 AND tenant_id = ?2 AND person_id = ?3",
-        params![claim_id.0, tenant_id.0, person_id.0],
-        |row| {
-            let kind: String = row.get(3)?;
-            let status: String = row.get(8)?;
-            let tier: String = row.get(9)?;
-            let processing_state: String = row.get(10)?;
-            Ok(Claim {
-                id: claim_id.clone(),
-                tenant_id: tenant_id.clone(),
-                person_id: person_id.clone(),
-                subject: row.get(0)?,
-                predicate: row.get(1)?,
-                value: row.get(2)?,
-                kind: serde_json::from_str(&format!("\"{kind}\""))
-                    .map_err(super::sql_json_error)?,
-                valid_time: crate::TimeRange { from: row.get(4)?, until: row.get(5)? },
-                recorded_time: crate::TimeRange { from: row.get(6)?, until: row.get(7)? },
-                status: serde_json::from_str(&format!("\"{status}\""))
-                    .map_err(super::sql_json_error)?,
-                tier: serde_json::from_str(&format!("\"{tier}\""))
-                    .map_err(super::sql_json_error)?,
-                processing_state: serde_json::from_str(&format!("\"{processing_state}\""))
-                    .map_err(super::sql_json_error)?,
-            })
-        },
-    ).map_err(Error::from)
+    transaction
+        .query_row(
+            "SELECT subject, predicate, value, kind, valid_from, valid_until, recorded_from, recorded_until, status, tier, processing_state FROM claims WHERE id = ?1 AND tenant_id = ?2 AND person_id = ?3",
+            params![claim_id.0, tenant_id.0, person_id.0],
+            |row| claim_from_row(row, claim_id.clone(), tenant_id, person_id),
+        )
+        .map_err(Error::from)
 }
 
 pub(super) fn claim_evidence_record(

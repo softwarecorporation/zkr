@@ -657,3 +657,153 @@ fn json_cli_stores_and_gates_a_feature_flagged_product_plan() {
     assert_eq!(items[0]["memory"]["kind"], "source");
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn json_cli_reads_evidence_dossiers_and_compares_two_temporal_points() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("zkr-dossier-{nonce}.db"));
+    let database = path.to_str().unwrap();
+    let remembered = run(
+        database,
+        "remember",
+        json!({
+            "tenant_id": "tenant",
+            "person_id": "person",
+            "kind": "conversation",
+            "text": "Sam works at Acme",
+            "captured_at": 0,
+            "recorded_at": 10,
+            "claim": { "subject": "Sam", "predicate": "employer", "value": "Acme", "kind": "fact", "valid_from": 0 }
+        }),
+    );
+    let old_claim_id = remembered["claim_id"].as_str().unwrap();
+    let original_evidence_id = remembered["evidence_id"].as_str().unwrap();
+    let rumor = run(
+        database,
+        "remember",
+        json!({
+            "tenant_id": "tenant",
+            "person_id": "person",
+            "kind": "conversation",
+            "text": "A rumor says Initech",
+            "captured_at": 10,
+            "recorded_at": 10
+        }),
+    );
+    let linked = run(
+        database,
+        "link",
+        json!({
+            "tenant_id": "tenant",
+            "person_id": "person",
+            "claim_id": old_claim_id,
+            "evidence_id": rumor["evidence_id"],
+            "relation": "contradicts",
+            "confidence_basis_points": 2500
+        }),
+    );
+    assert_eq!(linked, json!({ "ok": true }));
+    let dossier = run(
+        database,
+        "evidence-dossier",
+        json!({ "tenant_id": "tenant", "person_id": "person", "claim_id": old_claim_id }),
+    );
+    assert_eq!(dossier["claim"]["value"], "Acme");
+    assert_eq!(dossier["supports"].as_array().unwrap().len(), 1);
+    assert_eq!(dossier["supports"][0]["evidence_id"], original_evidence_id);
+    assert_eq!(dossier["contradictions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        dossier["contradictions"][0]["evidence_id"],
+        rumor["evidence_id"]
+    );
+    assert_eq!(
+        dossier["contradictions"][0]["quote"],
+        "A rumor says Initech"
+    );
+    assert_eq!(dossier["contested"], true);
+    assert_eq!(dossier["complete"], true);
+    assert_eq!(dossier["gaps"], json!([]));
+
+    let corrected = run(
+        database,
+        "correct",
+        json!({
+            "tenant_id": "tenant",
+            "person_id": "person",
+            "claim_id": old_claim_id,
+            "text": "Sam works at Beta",
+            "value": "Beta",
+            "valid_at": 15,
+            "recorded_at": 20
+        }),
+    );
+    let new_claim_id = corrected["claim_id"].as_str().unwrap();
+    let correction_evidence_id = corrected["evidence_id"].as_str().unwrap();
+    let old_dossier = run(
+        database,
+        "evidence-dossier",
+        json!({ "tenant_id": "tenant", "person_id": "person", "claim_id": old_claim_id }),
+    );
+    assert_eq!(old_dossier["claim"]["status"], "superseded");
+    assert_eq!(old_dossier["superseded_by"], json!([new_claim_id]));
+    assert_eq!(old_dossier["replaces"], json!([]));
+    let new_dossier = run(
+        database,
+        "evidence-dossier",
+        json!({ "tenant_id": "tenant", "person_id": "person", "claim_id": new_claim_id }),
+    );
+    assert_eq!(new_dossier["replaces"], json!([old_claim_id]));
+    assert_eq!(new_dossier["superseded_by"], json!([]));
+
+    let comparison = run(
+        database,
+        "temporal-compare",
+        json!({
+            "tenant_id": "tenant",
+            "person_id": "person",
+            "subject": "Sam",
+            "predicate": "employer",
+            "from": { "valid_at": 5, "recorded_at": 10 },
+            "to": { "valid_at": 16, "recorded_at": 25 }
+        }),
+    );
+    assert_eq!(
+        comparison["from"]["beliefs"][0]["claim"]["id"],
+        old_claim_id
+    );
+    assert_eq!(comparison["to"]["beliefs"][0]["claim"]["id"], new_claim_id);
+    assert_eq!(comparison["gained_claims"], json!([new_claim_id]));
+    assert_eq!(comparison["lost_claims"], json!([old_claim_id]));
+    assert_eq!(
+        comparison["evidence_gained"],
+        json!([correction_evidence_id])
+    );
+    assert_eq!(comparison["evidence_lost"], json!([original_evidence_id]));
+    assert_eq!(comparison["complete"], true);
+    assert_eq!(comparison["gaps"], json!([]));
+    let limitations = comparison["limitations"].as_array().unwrap();
+    assert_eq!(limitations.len(), 2);
+    assert!(
+        limitations[0]
+            .as_str()
+            .unwrap()
+            .contains("no recorded timestamp")
+    );
+    assert!(
+        limitations[1]
+            .as_str()
+            .unwrap()
+            .contains("deleted evidence")
+    );
+
+    let missing = run_failure(
+        database,
+        "evidence-dossier",
+        json!({ "tenant_id": "tenant", "person_id": "person", "claim_id": "missing" }),
+    );
+    assert!(missing.contains("record not found"));
+    std::fs::remove_file(path).unwrap();
+}
