@@ -89,8 +89,8 @@ source feature flags use the same `enabled_features` rule. `gained_claims`,
 `lost_claims`, `evidence_gained`, and `evidence_lost` are computed from the full
 matching claim and visible evidence sets at each point, independent of `limit`;
 each snapshot lists up to `limit` supporting and contradicting evidence IDs per
-belief, and snapshots report per-snapshot `truncated` flags, `complete`, and
-`gaps` for limit truncation or when neither point has a matching claim.
+belief, and each snapshot reports `truncated`; the comparison reports `complete`
+and `gaps` for limit truncation or when neither point has a matching claim.
 Tombstoned sources, deleted evidence, and retracted claims are excluded from
 both snapshots and from the gained/lost sets. `limitations` records that
 claim-evidence links carry no recorded timestamp, so a later link to older

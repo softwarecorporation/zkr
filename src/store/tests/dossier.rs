@@ -271,6 +271,7 @@ fn dossier_truncates_each_relation_and_bounds_quotes() {
         .find(|item| item.evidence_id == long_support.evidence_id)
         .unwrap();
     assert_eq!(long.quote.len(), 4096);
+    assert!(long.quote.capacity() <= 4096);
     assert!(long.quote_truncated);
     let short = capped
         .supports
@@ -890,6 +891,44 @@ fn dossier_and_comparison_reject_oversized_read_pages() {
         .unwrap_err();
     assert!(matches!(comparison_error, Error::Invalid(_)));
     assert!(comparison_error.to_string().contains("read page limit"));
+}
+
+#[test]
+fn temporal_compare_skips_oversized_claims_beyond_the_display_limit() {
+    let mut db = database();
+    let mut older = remember("a", "sam", "Old");
+    older.claim.as_mut().unwrap().value = "v".repeat(600_000);
+    older.captured_at = 0;
+    older.recorded_at = 10;
+    older.claim.as_mut().unwrap().valid_from = 0;
+    db.remember(older).unwrap();
+    let mut newer = remember("a", "sam", "New");
+    newer.captured_at = 0;
+    newer.recorded_at = 20;
+    newer.claim.as_mut().unwrap().valid_from = 0;
+    let newer_id = db.remember(newer).unwrap().claim_id.unwrap();
+    let point = TemporalQuery {
+        valid_at: 30,
+        recorded_at: 30,
+    };
+    let bounded = compare(&db, point.clone(), point.clone(), 1);
+    assert_eq!(bounded.from.beliefs.len(), 1);
+    assert_eq!(bounded.from.beliefs[0].claim.id, newer_id);
+    assert!(bounded.from.truncated);
+    let error = db
+        .temporal_compare(TemporalCompareInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            subject: "Sam".into(),
+            predicate: "employer".into(),
+            from: point.clone(),
+            to: point,
+            limit: 10,
+            enabled_features: Vec::new(),
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)));
+    assert!(error.to_string().contains("read page limit"));
 }
 
 #[test]

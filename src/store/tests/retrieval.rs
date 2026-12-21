@@ -727,6 +727,7 @@ fn retrieval_excerpts_are_utf8_safe_and_byte_bounded() {
         })
         .unwrap();
     assert!(item.excerpt.len() <= MAX_EXCERPT_BYTES);
+    assert!(item.excerpt.capacity() <= MAX_EXCERPT_BYTES);
     assert!(item.excerpt.starts_with("needle "));
     assert!(item.excerpt.is_char_boundary(item.excerpt.len()));
 }

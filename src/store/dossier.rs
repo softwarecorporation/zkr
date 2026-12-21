@@ -2,7 +2,6 @@ use super::export::claim_from_row;
 use super::retrieval::{MAX_EXCERPT_BYTES, bounded_excerpt};
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeSet;
 
 const LINK_TIME_LIMITATION: &str = "claim evidence links have no recorded timestamp; evidence visibility is filtered by source and evidence timestamps only, so a later link to older evidence can appear in an earlier snapshot";
 const DELETED_DATA_LIMITATION: &str = "tombstoned sources, deleted evidence and retracted claims are excluded from both snapshots; deletions are not reported as belief or evidence changes";
@@ -235,6 +234,7 @@ impl MemoryDb {
         let features_json = serde_json::to_string(&input.enabled_features)?;
         let transaction = self.connection.unchecked_transaction()?;
         let connection: &Connection = &transaction;
+        let mut page_bytes = 0usize;
         let (from, mut gaps) = temporal_snapshot(
             connection,
             &input.tenant_id,
@@ -245,6 +245,7 @@ impl MemoryDb {
             &features_json,
             limit,
             "from",
+            &mut page_bytes,
         )?;
         let (to, to_gaps) = temporal_snapshot(
             connection,
@@ -256,36 +257,63 @@ impl MemoryDb {
             &features_json,
             limit,
             "to",
+            &mut page_bytes,
         )?;
         gaps.extend(to_gaps);
-        let (from_claims, from_evidence) = temporal_membership(
-            connection,
-            &input.tenant_id,
-            &input.person_id,
-            &input.subject,
-            &input.predicate,
-            &input.from,
-            &features_json,
-        )?;
-        let (to_claims, to_evidence) = temporal_membership(
+        if from.beliefs.is_empty() && to.beliefs.is_empty() {
+            gaps.push("no matching claims at either point".to_owned());
+        }
+        let gained_claims = temporal_claim_difference(
             connection,
             &input.tenant_id,
             &input.person_id,
             &input.subject,
             &input.predicate,
             &input.to,
+            &input.from,
             &features_json,
+            &mut page_bytes,
         )?;
-        if from_claims.is_empty() && to_claims.is_empty() {
-            gaps.push("no matching claims at either point".to_owned());
-        }
+        let lost_claims = temporal_claim_difference(
+            connection,
+            &input.tenant_id,
+            &input.person_id,
+            &input.subject,
+            &input.predicate,
+            &input.from,
+            &input.to,
+            &features_json,
+            &mut page_bytes,
+        )?;
+        let evidence_gained = temporal_evidence_difference(
+            connection,
+            &input.tenant_id,
+            &input.person_id,
+            &input.subject,
+            &input.predicate,
+            &input.to,
+            &input.from,
+            &features_json,
+            &mut page_bytes,
+        )?;
+        let evidence_lost = temporal_evidence_difference(
+            connection,
+            &input.tenant_id,
+            &input.person_id,
+            &input.subject,
+            &input.predicate,
+            &input.from,
+            &input.to,
+            &features_json,
+            &mut page_bytes,
+        )?;
         let comparison = TemporalComparison {
             subject: input.subject,
             predicate: input.predicate,
-            gained_claims: to_claims.difference(&from_claims).cloned().collect(),
-            lost_claims: from_claims.difference(&to_claims).cloned().collect(),
-            evidence_gained: to_evidence.difference(&from_evidence).cloned().collect(),
-            evidence_lost: from_evidence.difference(&to_evidence).cloned().collect(),
+            gained_claims,
+            lost_claims,
+            evidence_gained,
+            evidence_lost,
             complete: gaps.is_empty(),
             gaps,
             limitations: vec![
@@ -302,6 +330,7 @@ impl MemoryDb {
 }
 
 fn visible_support_exists(
+    claim_alias: &str,
     valid_param: Option<&str>,
     recorded_param: Option<&str>,
     feature_param: &str,
@@ -321,7 +350,7 @@ fn visible_support_exists(
     FROM claim_evidence support_ce
     JOIN evidence support_e ON support_e.id = support_ce.evidence_id AND support_e.tenant_id = support_ce.tenant_id AND support_e.person_id = support_ce.person_id
     JOIN sources support_s ON support_s.id = support_e.source_id AND support_s.tenant_id = support_e.tenant_id AND support_s.person_id = support_e.person_id
-    WHERE support_ce.claim_id = c.id AND support_ce.tenant_id = c.tenant_id AND support_ce.person_id = c.person_id
+    WHERE support_ce.claim_id = {claim_alias}.id AND support_ce.tenant_id = {claim_alias}.tenant_id AND support_ce.person_id = {claim_alias}.person_id
       AND support_ce.relation = '\"supports\"'
       AND support_e.deleted_at IS NULL{evidence_time}
       AND support_s.deleted_at IS NULL{source_time}
@@ -330,16 +359,30 @@ fn visible_support_exists(
     )
 }
 
-fn temporal_claim_filter() -> String {
+fn temporal_claim_filter_for(
+    claim_alias: &str,
+    valid_param: &str,
+    recorded_param: &str,
+    feature_param: &str,
+) -> String {
     format!(
-        "c.tenant_id = ?1 AND c.person_id = ?2 AND c.subject = ?3 AND c.predicate = ?4
-         AND c.status IN ('accepted', 'superseded')
-         AND c.processing_state = 'processed'
-         AND c.valid_from <= ?5 AND (c.valid_until IS NULL OR c.valid_until > ?5)
-         AND c.recorded_from <= ?6 AND (c.recorded_until IS NULL OR c.recorded_until > ?6)
+        "{claim_alias}.tenant_id = ?1 AND {claim_alias}.person_id = ?2 AND {claim_alias}.subject = ?3 AND {claim_alias}.predicate = ?4
+         AND {claim_alias}.status IN ('accepted', 'superseded')
+         AND {claim_alias}.processing_state = 'processed'
+         AND {claim_alias}.valid_from <= {valid_param} AND ({claim_alias}.valid_until IS NULL OR {claim_alias}.valid_until > {valid_param})
+         AND {claim_alias}.recorded_from <= {recorded_param} AND ({claim_alias}.recorded_until IS NULL OR {claim_alias}.recorded_until > {recorded_param})
          AND {}",
-        visible_support_exists(Some("?5"), Some("?6"), "?7")
+        visible_support_exists(
+            claim_alias,
+            Some(valid_param),
+            Some(recorded_param),
+            feature_param
+        )
     )
+}
+
+fn temporal_claim_filter() -> String {
+    temporal_claim_filter_for("c", "?5", "?6", "?7")
 }
 
 fn read_claim(
@@ -357,7 +400,7 @@ fn read_claim(
                  WHERE c.id = ?1 AND c.tenant_id = ?2 AND c.person_id = ?3
                    AND c.status IN ('accepted', 'superseded')
                    AND {}",
-                visible_support_exists(None, None, "?4")
+                visible_support_exists("c", None, None, "?4")
             ),
             params![claim_id.0, tenant_id.0, person_id.0, features_json],
             |row| claim_from_row(row, claim_id.clone(), tenant_id, person_id),
@@ -482,6 +525,7 @@ fn temporal_snapshot(
     features_json: &str,
     limit: u32,
     label: &str,
+    page_bytes: &mut usize,
 ) -> Result<(TemporalSnapshot, Vec<String>)> {
     let mut statement = connection.prepare(&format!(
         "SELECT c.subject, c.predicate, c.value, c.kind, c.valid_from, c.valid_until, c.recorded_from, c.recorded_until, c.status, c.tier, c.processing_state, c.id
@@ -507,11 +551,19 @@ fn temporal_snapshot(
             claim_from_row(row, id, tenant_id, person_id)
         },
     )?;
-    let mut claims = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut claims = Vec::new();
+    let mut claims_truncated = false;
+    for row in rows {
+        let claim = row?;
+        if claims.len() == limit as usize {
+            claims_truncated = true;
+            break;
+        }
+        charge_read_page(page_bytes, &claim)?;
+        claims.push(claim);
+    }
     let mut gaps = Vec::new();
-    let claims_truncated = claims.len() > limit as usize;
     if claims_truncated {
-        claims.truncate(limit as usize);
         gaps.push(format!(
             "{label} snapshot truncated at limit {limit}; more matching claims exist"
         ));
@@ -528,6 +580,7 @@ fn temporal_snapshot(
             &EvidenceRelation::Supports,
             features_json,
             limit,
+            page_bytes,
         )?;
         let (contradiction_evidence_ids, contradiction_truncated) = temporal_evidence_ids(
             connection,
@@ -538,6 +591,7 @@ fn temporal_snapshot(
             &EvidenceRelation::Contradicts,
             features_json,
             limit,
+            page_bytes,
         )?;
         evidence_truncated |= support_truncated || contradiction_truncated;
         beliefs.push(TemporalBelief {
@@ -572,6 +626,7 @@ fn temporal_evidence_ids(
     relation: &EvidenceRelation,
     features_json: &str,
     limit: u32,
+    page_bytes: &mut usize,
 ) -> Result<(Vec<EvidenceId>, bool)> {
     let relation_json = serde_json::to_string(relation)?;
     let mut statement = connection.prepare_cached(
@@ -599,62 +654,133 @@ fn temporal_evidence_ids(
         ],
         |row| Ok(EvidenceId(row.get(0)?)),
     )?;
-    let mut ids = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = ids.len() > limit as usize;
-    ids.truncate(limit as usize);
+    let mut ids = Vec::new();
+    let mut truncated = false;
+    for row in rows {
+        let id = row?;
+        if ids.len() == limit as usize {
+            truncated = true;
+            break;
+        }
+        charge_read_page(page_bytes, &id)?;
+        ids.push(id);
+    }
     Ok((ids, truncated))
 }
 
-fn temporal_membership(
+#[allow(clippy::too_many_arguments)]
+fn temporal_claim_difference(
     connection: &Connection,
     tenant_id: &TenantId,
     person_id: &PersonId,
     subject: &str,
     predicate: &str,
-    query: &TemporalQuery,
+    present: &TemporalQuery,
+    absent: &TemporalQuery,
     features_json: &str,
-) -> Result<(BTreeSet<ClaimId>, BTreeSet<EvidenceId>)> {
-    let claim_filter = temporal_claim_filter();
-    let mut claim_statement =
-        connection.prepare(&format!("SELECT c.id FROM claims c WHERE {claim_filter}"))?;
-    let claim_rows = claim_statement.query_map(
+    page_bytes: &mut usize,
+) -> Result<Vec<ClaimId>> {
+    let sql = format!(
+        "SELECT c.id FROM claims c WHERE {}
+         EXCEPT
+         SELECT c.id FROM claims c WHERE {}
+         ORDER BY 1",
+        temporal_claim_filter_for("c", "?5", "?6", "?7"),
+        temporal_claim_filter_for("c", "?8", "?9", "?7")
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(
         params![
             tenant_id.0,
             person_id.0,
             subject,
             predicate,
-            query.valid_at,
-            query.recorded_at,
-            features_json
+            present.valid_at,
+            present.recorded_at,
+            features_json,
+            absent.valid_at,
+            absent.recorded_at
         ],
         |row| Ok(ClaimId(row.get(0)?)),
     )?;
-    let claims = claim_rows.collect::<std::result::Result<BTreeSet<_>, _>>()?;
-    let mut evidence_statement = connection.prepare(&format!(
-        "SELECT DISTINCT ce.evidence_id
+    let mut ids = Vec::new();
+    for row in rows {
+        let id = row?;
+        charge_read_page(page_bytes, &id)?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn temporal_evidence_membership_query(
+    valid_param: &str,
+    recorded_param: &str,
+    feature_param: &str,
+) -> String {
+    format!(
+        "SELECT ce.evidence_id
          FROM claims c
          JOIN claim_evidence ce ON ce.claim_id = c.id AND ce.tenant_id = c.tenant_id AND ce.person_id = c.person_id
          JOIN evidence e ON e.id = ce.evidence_id AND e.tenant_id = ce.tenant_id AND e.person_id = ce.person_id
          JOIN sources s ON s.id = e.source_id AND s.tenant_id = e.tenant_id AND s.person_id = e.person_id
-         WHERE {claim_filter}
-           AND e.deleted_at IS NULL AND e.recorded_at <= ?6
-           AND s.deleted_at IS NULL AND s.captured_at <= ?5 AND s.recorded_at <= ?6
-           AND (s.feature_flag IS NULL OR s.feature_flag IN (SELECT value FROM json_each(?7)))"
-    ))?;
-    let evidence_rows = evidence_statement.query_map(
+         WHERE {}
+           AND e.deleted_at IS NULL AND e.recorded_at <= {recorded_param}
+           AND s.deleted_at IS NULL AND s.captured_at <= {valid_param} AND s.recorded_at <= {recorded_param}
+           AND (s.feature_flag IS NULL OR s.feature_flag IN (SELECT value FROM json_each({feature_param})))",
+        temporal_claim_filter_for("c", valid_param, recorded_param, feature_param)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn temporal_evidence_difference(
+    connection: &Connection,
+    tenant_id: &TenantId,
+    person_id: &PersonId,
+    subject: &str,
+    predicate: &str,
+    present: &TemporalQuery,
+    absent: &TemporalQuery,
+    features_json: &str,
+    page_bytes: &mut usize,
+) -> Result<Vec<EvidenceId>> {
+    let sql = format!(
+        "{} EXCEPT {} ORDER BY 1",
+        temporal_evidence_membership_query("?5", "?6", "?7"),
+        temporal_evidence_membership_query("?8", "?9", "?7")
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(
         params![
             tenant_id.0,
             person_id.0,
             subject,
             predicate,
-            query.valid_at,
-            query.recorded_at,
-            features_json
+            present.valid_at,
+            present.recorded_at,
+            features_json,
+            absent.valid_at,
+            absent.recorded_at
         ],
         |row| Ok(EvidenceId(row.get(0)?)),
     )?;
-    let evidence = evidence_rows.collect::<std::result::Result<BTreeSet<_>, _>>()?;
-    Ok((claims, evidence))
+    let mut ids = Vec::new();
+    for row in rows {
+        let id = row?;
+        charge_read_page(page_bytes, &id)?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn charge_read_page<T: Serialize>(page_bytes: &mut usize, item: &T) -> Result<()> {
+    let item_bytes = serde_json::to_vec(item)?.len();
+    *page_bytes = page_bytes.saturating_add(item_bytes + 1);
+    if *page_bytes > MAX_READ_PAGE_BYTES {
+        return Err(Error::Invalid(format!(
+            "temporal comparison exceeds the {MAX_READ_PAGE_BYTES}-byte read page limit"
+        )));
+    }
+    Ok(())
 }
 
 fn enforce_read_page_limit<T: Serialize>(label: &str, value: &T) -> Result<()> {
