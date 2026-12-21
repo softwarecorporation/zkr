@@ -88,12 +88,17 @@ Evidence IDs in a snapshot are filtered by source and evidence timestamps, and
 source feature flags use the same `enabled_features` rule. `gained_claims`,
 `lost_claims`, `evidence_gained`, and `evidence_lost` are computed from the full
 matching claim and visible evidence sets at each point, independent of `limit`;
-snapshots report per-snapshot `truncated` flags, `complete`, and `gaps` for limit
-truncation. A `limitations` entry records that claim-evidence links carry no
-recorded timestamp, so a later link to older evidence can appear in an earlier
-snapshot. Both commands read one consistent database snapshot, are scoped by
-tenant and person, and responses over the 1,000,000-byte read page limit fail
-explicitly instead of returning a truncated view.
+each snapshot lists up to `limit` supporting and contradicting evidence IDs per
+belief, and snapshots report per-snapshot `truncated` flags, `complete`, and
+`gaps` for limit truncation or when neither point has a matching claim.
+Tombstoned sources, deleted evidence, and retracted claims are excluded from
+both snapshots and from the gained/lost sets. `limitations` records that
+claim-evidence links carry no recorded timestamp, so a later link to older
+evidence can appear in an earlier snapshot, and that deletions are excluded
+rather than reported as belief or evidence changes. Both commands read one
+consistent database snapshot, are scoped by tenant and person, and responses
+over the 1,000,000-byte read page limit fail explicitly instead of returning a
+truncated view.
 
 ## Agent plugins
 

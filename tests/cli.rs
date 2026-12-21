@@ -784,7 +784,20 @@ fn json_cli_reads_evidence_dossiers_and_compares_two_temporal_points() {
     assert_eq!(comparison["evidence_lost"], json!([original_evidence_id]));
     assert_eq!(comparison["complete"], true);
     assert_eq!(comparison["gaps"], json!([]));
-    assert_eq!(comparison["limitations"].as_array().unwrap().len(), 1);
+    let limitations = comparison["limitations"].as_array().unwrap();
+    assert_eq!(limitations.len(), 2);
+    assert!(
+        limitations[0]
+            .as_str()
+            .unwrap()
+            .contains("no recorded timestamp")
+    );
+    assert!(
+        limitations[1]
+            .as_str()
+            .unwrap()
+            .contains("deleted evidence")
+    );
 
     let missing = run_failure(
         database,

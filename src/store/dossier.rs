@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 
 const LINK_TIME_LIMITATION: &str = "claim evidence links have no recorded timestamp; evidence visibility is filtered by source and evidence timestamps only, so a later link to older evidence can appear in an earlier snapshot";
+const DELETED_DATA_LIMITATION: &str = "tombstoned sources, deleted evidence and retracted claims are excluded from both snapshots; deletions are not reported as belief or evidence changes";
 
 /// Request for one claim's visible evidence dossier.
 #[derive(Debug, Deserialize)]
@@ -81,11 +82,13 @@ pub struct TemporalCompareInput {
     pub enabled_features: Vec<String>,
 }
 
-/// One claim visible at a bitemporal point with its visible evidence IDs.
+/// One claim visible at a bitemporal point.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TemporalBelief {
     pub claim: Claim,
+    /// Visible supporting evidence IDs, ordered by evidence ID and capped by `limit`.
     pub support_evidence_ids: Vec<EvidenceId>,
+    /// Visible contradicting evidence IDs, ordered by evidence ID and capped by `limit`.
     pub contradiction_evidence_ids: Vec<EvidenceId>,
 }
 
@@ -94,7 +97,9 @@ pub struct TemporalBelief {
 pub struct TemporalSnapshot {
     pub valid_at: Timestamp,
     pub recorded_at: Timestamp,
+    /// Up to `limit` beliefs, ordered newest recorded first then claim ID.
     pub beliefs: Vec<TemporalBelief>,
+    /// True when the claim list or any evidence ID list was truncated by `limit`.
     pub truncated: bool,
 }
 
@@ -102,7 +107,9 @@ pub struct TemporalSnapshot {
 ///
 /// `gained_*` and `lost_*` are computed from the full matching claim and visible
 /// evidence sets at each point, independent of `limit`. Snapshots are limited
-/// displays; `complete`/`gaps` report snapshot or evidence-list truncation.
+/// displays; `complete`/`gaps` report snapshot or evidence-list truncation and a
+/// no-match gap when neither point has a visible matching claim. `limitations`
+/// lists inherent omissions: missing link timestamps and excluded deleted data.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TemporalComparison {
     pub subject: String,
@@ -211,11 +218,15 @@ impl MemoryDb {
     /// visibility rule as `search` with `as_of`: accepted or superseded, processed,
     /// their valid and recorded intervals contain the requested point, at least one
     /// visible supporting evidence link exists, and source feature flags require
-    /// `enabled_features`. Snapshots are ordered newest recorded first.
+    /// `enabled_features`. Tombstoned sources, deleted evidence, and retracted
+    /// claims are excluded from both snapshots and from the diff sets; that
+    /// limitation is reported in `limitations`. Snapshots are ordered newest
+    /// recorded first and their evidence ID lists are capped by `limit`.
     /// `gained_*`/`lost_*` use the full matching claim and visible evidence sets,
     /// independent of `limit`. Evidence IDs are filtered by source and evidence
-    /// timestamps because links carry no recorded timestamp. Responses over the
-    /// 1,000,000-byte read page limit fail explicitly.
+    /// timestamps because links carry no recorded timestamp. A no-match gap is
+    /// reported when neither point has a visible matching claim. Responses over
+    /// the 1,000,000-byte read page limit fail explicitly.
     pub fn temporal_compare(&self, input: TemporalCompareInput) -> Result<TemporalComparison> {
         require_scope(&input.tenant_id, &input.person_id)?;
         require_text("subject", &input.subject)?;
@@ -265,6 +276,9 @@ impl MemoryDb {
             &input.to,
             &features_json,
         )?;
+        if from_claims.is_empty() && to_claims.is_empty() {
+            gaps.push("no matching claims at either point".to_owned());
+        }
         let comparison = TemporalComparison {
             subject: input.subject,
             predicate: input.predicate,
@@ -274,7 +288,10 @@ impl MemoryDb {
             evidence_lost: from_evidence.difference(&to_evidence).cloned().collect(),
             complete: gaps.is_empty(),
             gaps,
-            limitations: vec![LINK_TIME_LIMITATION.to_owned()],
+            limitations: vec![
+                LINK_TIME_LIMITATION.to_owned(),
+                DELETED_DATA_LIMITATION.to_owned(),
+            ],
             from,
             to,
         };
@@ -284,7 +301,20 @@ impl MemoryDb {
     }
 }
 
-fn visible_support_exists(feature_param: &str) -> String {
+fn visible_support_exists(
+    valid_param: Option<&str>,
+    recorded_param: Option<&str>,
+    feature_param: &str,
+) -> String {
+    let evidence_time = recorded_param
+        .map(|recorded| format!(" AND support_e.recorded_at <= {recorded}"))
+        .unwrap_or_default();
+    let source_time = match (valid_param, recorded_param) {
+        (Some(valid), Some(recorded)) => {
+            format!(" AND support_s.captured_at <= {valid} AND support_s.recorded_at <= {recorded}")
+        }
+        _ => String::new(),
+    };
     format!(
         "EXISTS (
     SELECT 1
@@ -293,30 +323,22 @@ fn visible_support_exists(feature_param: &str) -> String {
     JOIN sources support_s ON support_s.id = support_e.source_id AND support_s.tenant_id = support_e.tenant_id AND support_s.person_id = support_e.person_id
     WHERE support_ce.claim_id = c.id AND support_ce.tenant_id = c.tenant_id AND support_ce.person_id = c.person_id
       AND support_ce.relation = '\"supports\"'
-      AND support_e.deleted_at IS NULL
-      AND support_s.deleted_at IS NULL
+      AND support_e.deleted_at IS NULL{evidence_time}
+      AND support_s.deleted_at IS NULL{source_time}
       AND (support_s.feature_flag IS NULL OR support_s.feature_flag IN (SELECT value FROM json_each({feature_param})))
 )"
     )
 }
 
-fn visible_support_exists_at(
-    valid_param: &str,
-    recorded_param: &str,
-    feature_param: &str,
-) -> String {
+fn temporal_claim_filter() -> String {
     format!(
-        "EXISTS (
-    SELECT 1
-    FROM claim_evidence support_ce
-    JOIN evidence support_e ON support_e.id = support_ce.evidence_id AND support_e.tenant_id = support_ce.tenant_id AND support_e.person_id = support_ce.person_id
-    JOIN sources support_s ON support_s.id = support_e.source_id AND support_s.tenant_id = support_e.tenant_id AND support_s.person_id = support_e.person_id
-    WHERE support_ce.claim_id = c.id AND support_ce.tenant_id = c.tenant_id AND support_ce.person_id = c.person_id
-      AND support_ce.relation = '\"supports\"'
-      AND support_e.deleted_at IS NULL AND support_e.recorded_at <= {recorded_param}
-      AND support_s.deleted_at IS NULL AND support_s.captured_at <= {valid_param} AND support_s.recorded_at <= {recorded_param}
-      AND (support_s.feature_flag IS NULL OR support_s.feature_flag IN (SELECT value FROM json_each({feature_param})))
-)"
+        "c.tenant_id = ?1 AND c.person_id = ?2 AND c.subject = ?3 AND c.predicate = ?4
+         AND c.status IN ('accepted', 'superseded')
+         AND c.processing_state = 'processed'
+         AND c.valid_from <= ?5 AND (c.valid_until IS NULL OR c.valid_until > ?5)
+         AND c.recorded_from <= ?6 AND (c.recorded_until IS NULL OR c.recorded_until > ?6)
+         AND {}",
+        visible_support_exists(Some("?5"), Some("?6"), "?7")
     )
 }
 
@@ -335,7 +357,7 @@ fn read_claim(
                  WHERE c.id = ?1 AND c.tenant_id = ?2 AND c.person_id = ?3
                    AND c.status IN ('accepted', 'superseded')
                    AND {}",
-                visible_support_exists("?4")
+                visible_support_exists(None, None, "?4")
             ),
             params![claim_id.0, tenant_id.0, person_id.0, features_json],
             |row| claim_from_row(row, claim_id.clone(), tenant_id, person_id),
@@ -464,15 +486,10 @@ fn temporal_snapshot(
     let mut statement = connection.prepare(&format!(
         "SELECT c.subject, c.predicate, c.value, c.kind, c.valid_from, c.valid_until, c.recorded_from, c.recorded_until, c.status, c.tier, c.processing_state, c.id
          FROM claims c
-         WHERE c.tenant_id = ?1 AND c.person_id = ?2 AND c.subject = ?3 AND c.predicate = ?4
-           AND c.status IN ('accepted', 'superseded')
-           AND c.processing_state = 'processed'
-           AND c.valid_from <= ?5 AND (c.valid_until IS NULL OR c.valid_until > ?5)
-           AND c.recorded_from <= ?6 AND (c.recorded_until IS NULL OR c.recorded_until > ?6)
-           AND {}
+         WHERE {}
          ORDER BY c.recorded_from DESC, c.id ASC
          LIMIT ?8",
-        visible_support_exists_at("?5", "?6", "?7")
+        temporal_claim_filter()
     ))?;
     let rows = statement.query_map(
         params![
@@ -597,15 +614,7 @@ fn temporal_membership(
     query: &TemporalQuery,
     features_json: &str,
 ) -> Result<(BTreeSet<ClaimId>, BTreeSet<EvidenceId>)> {
-    let claim_filter = format!(
-        "c.tenant_id = ?1 AND c.person_id = ?2 AND c.subject = ?3 AND c.predicate = ?4
-         AND c.status IN ('accepted', 'superseded')
-         AND c.processing_state = 'processed'
-         AND c.valid_from <= ?5 AND (c.valid_until IS NULL OR c.valid_until > ?5)
-         AND c.recorded_from <= ?6 AND (c.recorded_until IS NULL OR c.recorded_until > ?6)
-         AND {}",
-        visible_support_exists_at("?5", "?6", "?7")
-    );
+    let claim_filter = temporal_claim_filter();
     let mut claim_statement =
         connection.prepare(&format!("SELECT c.id FROM claims c WHERE {claim_filter}"))?;
     let claim_rows = claim_statement.query_map(
