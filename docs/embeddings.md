@@ -42,6 +42,6 @@ Callers generate the query vector with the same model and version used for store
 }
 ```
 
-zkr scans matching persisted vectors exactly and combines their dense rank with SQLite FTS using deterministic reciprocal-rank fusion. Before scoring, it compares every vector's recorded revision, hash, dimension, normalization, distance, and vector encoding with the current live target and lane, so stale, malformed, mixed, and deleted projections cannot affect retrieval. Live source and evidence projections map to accepted cited claims when available; otherwise they remain directly retrievable as cited raw memory. New writes that would mix configurations within a model version are rejected.
+zkr scans matching persisted vectors exactly and combines their dense rank with SQLite FTS using deterministic reciprocal-rank fusion. Before scoring, it compares every vector's recorded revision, hash, dimension, normalization, distance, and vector encoding with the current live target and lane, so stale, malformed, mixed, and deleted projections cannot affect retrieval. Source and evidence projections with support links map only to live claims. This prevents superseded claims from reappearing as raw text. Unlinked captures remain directly retrievable. New writes that would mix configurations within a model version are rejected.
 
 The initial model remains a caller choice. Before selecting a default, compare multilingual recall, latency, binary size, memory use, and platform support on LoCoMo, LongMemEval, and a private correction/deletion corpus.

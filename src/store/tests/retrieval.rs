@@ -854,24 +854,27 @@ fn expired_claims_do_not_fall_back_to_stale_raw_evidence() {
     };
     db.migrate().unwrap();
     let remembered = db.remember(remember("a", "sam", "Acme")).unwrap();
-    let target = EmbeddingTarget::Claim(remembered.claim_id.clone().unwrap());
-    db.upsert_embedding(EmbeddingInput {
-        tenant_id: TenantId("a".into()),
-        person_id: PersonId("sam".into()),
-        target,
-        embedding: Embedding {
-            vector: vec![1.0, 0.0],
-            model: "test/model".into(),
-            version: "1".into(),
-            input_hash: hash_for(
-                &db,
-                EmbeddingTarget::Claim(remembered.claim_id.clone().unwrap()),
-            ),
-            normalization: VectorNormalization::L2,
-            distance: VectorDistance::Cosine,
-        },
-    })
-    .unwrap();
+    for target in [
+        EmbeddingTarget::Claim(remembered.claim_id.clone().unwrap()),
+        EmbeddingTarget::Source(remembered.source_id),
+        EmbeddingTarget::Evidence(remembered.evidence_id),
+    ] {
+        let input_hash = hash_for(&db, target.clone());
+        db.upsert_embedding(EmbeddingInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            target,
+            embedding: Embedding {
+                vector: vec![1.0, 0.0],
+                model: "test/model".into(),
+                version: "1".into(),
+                input_hash,
+                normalization: VectorNormalization::L2,
+                distance: VectorDistance::Cosine,
+            },
+        })
+        .unwrap();
+    }
     db.connection
         .execute(
             "UPDATE claims SET valid_until = 20, recorded_until = 20 WHERE id = ?1",
