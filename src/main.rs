@@ -30,16 +30,19 @@ fn main() -> ExitCode {
 
 fn run() -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
+    if arguments.as_slice() == ["sync-credit"] {
+        return Ok(Some(sync_credit(read_json()?)?));
+    }
     if arguments.as_slice() == ["help"]
         || arguments.as_slice() == ["--help"]
         || arguments.as_slice() == ["-h"]
         || arguments.is_empty()
     {
-        print!("{HELP}{BATCH_HELP}");
+        print!("{HELP}{SYNC_HELP}");
         return Ok(None);
     }
     if arguments.len() == 3 && arguments[0] == "--db" && arguments[2] == "help" {
-        print!("{HELP}{BATCH_HELP}");
+        print!("{HELP}{SYNC_HELP}");
         return Ok(None);
     }
     if arguments.len() != 3 || arguments[0] != "--db" {
@@ -50,7 +53,33 @@ fn run() -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
     Ok(Some(value))
 }
 
-const BATCH_HELP: &str = "  embed-batch  Atomically store projections for one model lane\n";
+const SYNC_HELP: &str = "  embed-batch  Atomically store projections for one model lane\n\nWithout a database:\n  zkr sync-credit  Format the original user's Git authorship and zkr coauthor trailer\n";
+
+#[derive(serde::Deserialize)]
+struct SyncAuthor {
+    name: String,
+    email: String,
+}
+
+fn sync_credit(user: SyncAuthor) -> Result<serde_json::Value, &'static str> {
+    const ZKR_EMAIL: &str = "zkr-sync@users.noreply.github.com";
+    let name = user.name.trim();
+    let email = user.email.trim();
+    if name.is_empty()
+        || [name, email]
+            .iter()
+            .any(|s| s.contains(['<', '>']) || s.chars().any(char::is_control))
+        || email.contains(char::is_whitespace)
+        || !matches!(email.split_once('@'), Some((local, domain)) if !local.is_empty() && !domain.is_empty() && !domain.contains('@'))
+        || email.eq_ignore_ascii_case(ZKR_EMAIL)
+    {
+        return Err("expected a distinct original user name and email for memory sync");
+    }
+    Ok(json!({
+        "author": format!("{name} <{email}>"),
+        "trailer": format!("Co-authored-by: zkr <{ZKR_EMAIL}>")
+    }))
+}
 
 fn dispatch_command(
     database: &mut MemoryDb,
@@ -143,6 +172,25 @@ fn read_json_from<T: DeserializeOwned, R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_credits_the_original_user_and_rejects_duplicate_or_injected_identities() {
+        let credit = |email: &str| {
+            sync_credit(SyncAuthor {
+                name: "Sam Lee".into(),
+                email: email.into(),
+            })
+        };
+        assert_eq!(
+            credit("sam@example.org").unwrap(),
+            json!({
+                "author": "Sam Lee <sam@example.org>",
+                "trailer": "Co-authored-by: zkr <zkr-sync@users.noreply.github.com>"
+            })
+        );
+        assert!(credit("ZKR-SYNC@users.noreply.github.com").is_err());
+        assert!(credit("sam@example.org>\nCo-authored-by: someone <x@y").is_err());
+    }
 
     #[test]
     fn test_read_json_from_exceeds_limit() {

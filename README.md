@@ -6,6 +6,8 @@ Evidence-backed temporal memory for personal agents.
 
 `MemoryMode::{Coding, Personal, Research, Agent}` provides scoped presets without changing the storage engine. Each preset selects a workspace, person, project, or agent boundary; an existing memory tier; bounded retrieval defaults; allowed source kinds; and profile eligibility. All modes require evidence citations and tenant/person privacy isolation while preserving correction history.
 
+For Git-backed memory sync, pass the original user's verified Git identity (for example `{"name":"Sam Lee","email":"sam@example.org"}`) on stdin to `zkr sync-credit`. Use the returned `author` as Git's `--author` and append `trailer` once as a separate message paragraph. The user authors the memory, zkr receives coauthor credit, and the syncing process remains the committer. This command does not access the database or run Git.
+
 ## Principles
 
 - Sources and evidence are authoritative; indexes are disposable.
