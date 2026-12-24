@@ -113,6 +113,37 @@ fn json_cli_remembers_and_returns_cited_search_results() {
 }
 
 #[test]
+fn embedding_batch_rolls_back_when_a_later_target_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.db");
+    let db = path.to_str().unwrap();
+    run(
+        db,
+        "remember",
+        json!({"tenant_id":"t","person_id":"p","kind":"conversation","text":"winter","captured_at":10,"recorded_at":10}),
+    );
+    let audit = || {
+        run(
+            db,
+            "projections",
+            json!({"tenant_id":"t","person_id":"p","model":"local","version":"1","limit":10}),
+        )
+    };
+    let missing = audit();
+    let items: Vec<_> = missing.as_array().unwrap().iter().map(|issue| json!({
+        "tenant_id":"t","person_id":"p","target":issue["input"]["target"],
+        "embedding":{"model":"local","version":"1","input_hash":issue["input"]["input_hash"],"vector":[0.0,1.0],"normalization":"l2","distance":"cosine"}
+    })).collect();
+    assert_eq!(items.len(), 2);
+    let mut bad = json!({"items":items});
+    bad["items"][1]["embedding"]["input_hash"] = json!("stale");
+    assert!(run_failure(db, "embed-batch", bad).contains("input_hash"));
+    assert_eq!(audit(), missing);
+    run(db, "embed-batch", json!({"items":items}));
+    assert_eq!(audit(), json!([]));
+}
+
+#[test]
 fn json_cli_retrieves_raw_capture_without_a_claim() {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)

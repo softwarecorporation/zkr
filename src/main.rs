@@ -35,11 +35,11 @@ fn run() -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
         || arguments.as_slice() == ["-h"]
         || arguments.is_empty()
     {
-        print!("{HELP}");
+        print!("{HELP}{BATCH_HELP}");
         return Ok(None);
     }
     if arguments.len() == 3 && arguments[0] == "--db" && arguments[2] == "help" {
-        print!("{HELP}");
+        print!("{HELP}{BATCH_HELP}");
         return Ok(None);
     }
     if arguments.len() != 3 || arguments[0] != "--db" {
@@ -49,6 +49,8 @@ fn run() -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
     let value = dispatch_command(&mut database, arguments[2].as_str())?;
     Ok(Some(value))
 }
+
+const BATCH_HELP: &str = "  embed-batch  Atomically store projections for one model lane\n";
 
 fn dispatch_command(
     database: &mut MemoryDb,
@@ -108,6 +110,13 @@ fn dispatch_command(
         }
         "embed" => {
             serde_json::to_value(database.upsert_embedding(read_json::<EmbeddingInput>()?)?)?
+        }
+        "embed-batch" => {
+            #[derive(serde::Deserialize)]
+            struct Batch {
+                items: Vec<EmbeddingInput>,
+            }
+            serde_json::to_value(database.upsert_embeddings(read_json::<Batch>()?.items)?)?
         }
         "export" => serde_json::to_value(database.export(read_json::<ExportInput>()?)?)?,
         "apply" => serde_json::to_value(database.apply(read_json::<ApplyInput>()?)?)?,

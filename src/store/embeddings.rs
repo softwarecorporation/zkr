@@ -428,61 +428,89 @@ impl MemoryDb {
     }
 
     pub fn upsert_embedding(&mut self, input: EmbeddingInput) -> Result<StoredEmbedding> {
-        require_scope(&input.tenant_id, &input.person_id)?;
-        validate_embedding(&input.embedding)?;
-        let (target_kind, target_id) = embedding_target_parts(&input.target);
+        Ok(self.upsert_embeddings(vec![input])?.remove(0))
+    }
+
+    /// Validate a single model lane once and commit the whole projection batch atomically.
+    pub fn upsert_embeddings(
+        &mut self,
+        inputs: Vec<EmbeddingInput>,
+    ) -> Result<Vec<StoredEmbedding>> {
+        let first = inputs
+            .first()
+            .ok_or_else(|| Error::Invalid("empty embedding batch".into()))?;
+        require_scope(&first.tenant_id, &first.person_id)?;
+        let model = &first.embedding;
+        let mut targets = HashSet::new();
+        for item in &inputs {
+            validate_embedding(&item.embedding)?;
+            if item.tenant_id != first.tenant_id
+                || item.person_id != first.person_id
+                || item.embedding.model != model.model
+                || item.embedding.version != model.version
+                || item.embedding.normalization != model.normalization
+                || item.embedding.distance != model.distance
+                || item.embedding.vector.len() != model.vector.len()
+                || !targets.insert(&item.target)
+            {
+                return Err(Error::Invalid(
+                    "expected distinct targets in one scoped embedding lane".into(),
+                ));
+            }
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let projection = projection_input_from(
-            &transaction,
-            &input.tenant_id,
-            &input.person_id,
-            input.target.clone(),
-        )?;
-        if input.embedding.input_hash != projection.input_hash {
-            return Err(Error::Invalid(format!(
-                "embedding input_hash does not match current target input; expected {}",
-                projection.input_hash
-            )));
-        }
-        let dimension = input.embedding.vector.len();
-        let normalization = serde_json::to_string(&input.embedding.normalization)?;
-        let distance = serde_json::to_string(&input.embedding.distance)?;
         let lane = current_embedding_lane(
             &transaction,
-            &input.tenant_id,
-            &input.person_id,
-            &input.embedding.model,
-            &input.embedding.version,
-            Some((target_kind, target_id)),
+            &first.tenant_id,
+            &first.person_id,
+            &model.model,
+            &model.version,
+            (inputs.len() == 1).then(|| embedding_target_parts(&first.target)),
         )?;
-        if lane.as_ref().is_some_and(|lane| {
-            lane != &(
-                dimension,
-                input.embedding.normalization.clone(),
-                input.embedding.distance.clone(),
-            )
+        if lane.is_some_and(|(dim, norm, distance)| {
+            dim != model.vector.len() || norm != model.normalization || distance != model.distance
         }) {
             return Err(Error::Invalid(
                 "embedding configuration conflicts with the existing model/version lane".to_owned(),
             ));
         }
         let created_at = transaction.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
-        transaction.execute(
+        let mut stored = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let (target_kind, target_id) = embedding_target_parts(&input.target);
+            let projection = projection_input_from(
+                &transaction,
+                &input.tenant_id,
+                &input.person_id,
+                input.target.clone(),
+            )?;
+            if input.embedding.input_hash != projection.input_hash {
+                return Err(Error::Invalid(format!(
+                    "embedding input_hash does not match current target input; expected {}",
+                    projection.input_hash
+                )));
+            }
+            let dimension = input.embedding.vector.len();
+            let normalization = serde_json::to_string(&input.embedding.normalization)?;
+            let distance = serde_json::to_string(&input.embedding.distance)?;
+            transaction.execute(
             "INSERT INTO embeddings(tenant_id, person_id, target_kind, target_id, model, version, dimension, input_hash, target_revision, created_at, normalization, distance, vector)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(tenant_id, person_id, target_kind, target_id, model, version) DO UPDATE SET dimension = excluded.dimension, input_hash = excluded.input_hash, target_revision = excluded.target_revision, created_at = excluded.created_at, normalization = excluded.normalization, distance = excluded.distance, vector = excluded.vector",
             params![input.tenant_id.0, input.person_id.0, target_kind, target_id, input.embedding.model, input.embedding.version, dimension, projection.input_hash, projection.target_revision, created_at, normalization, distance, serde_json::to_string(&input.embedding.vector)?],
         )?;
+            stored.push(StoredEmbedding {
+                target: input.target,
+                dimension,
+                target_revision: projection.target_revision,
+                input_hash: projection.input_hash,
+                created_at,
+            });
+        }
         transaction.commit()?;
-        Ok(StoredEmbedding {
-            target: input.target,
-            dimension,
-            target_revision: projection.target_revision,
-            input_hash: projection.input_hash,
-            created_at,
-        })
+        Ok(stored)
     }
 
     pub fn projection_input(

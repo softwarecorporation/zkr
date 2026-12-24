@@ -22,6 +22,8 @@ printf '%s' '{"tenant_id":"local","person_id":"me","model":"provider/model","ver
   | zkr --db ~/.zkr/memory.db projections
 ```
 
+For local model inference, send `embed-batch` an object with an `items` array of `embed` requests. Use distinct targets in one tenant, person, model, version and vector configuration. Keep each nonempty request within 1 MiB. The command checks the stored lane once and returns stored projections in request order. If any input hash changed, the whole batch rolls back. Fetch fresh `projections` before retrying. Model files and vectors stay out of the export feed.
+
 Search works without embeddings through SQLite FTS. When real vectors exist, zkr combines lexical and dense candidates into one bounded cited retrieval pack. It does not ship a fake hash embedder or silently mix incompatible vector spaces.
 
 Callers generate the query vector with the same model and version used for stored projections, then pass it to `search`:
