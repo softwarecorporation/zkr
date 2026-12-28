@@ -42,6 +42,52 @@ printf '%s' '{"tenant_id":"local","person_id":"me","query":"plans","limit":5}' \
 
 `correct` requires separate `valid_at` and `recorded_at` values. Add an `as_of` object with those same keys to `search` only when bitemporal history is required; ordinary retrieval returns current supported claims. Optional `aliases` on `remember` are extra FTS tokens only — they do not change source text, excerpts, or the commit feed. Run `zkr --help` for `wake`, `zoom`, `nap`, `merge`, `rebuild`, `get`, `evidence-dossier`, `temporal-compare`, `link`, `promote`, `archive`, `profile`, `profiles`, `profile-pager`, `delete`, `repair`, `review`, `reviews`, `projections`, `embed`, `export`, and `apply`. `link` records supporting or contradicting evidence without changing a claim. `promote` moves a processed `short_term` claim to `long_term`; `archive` moves a processed claim out of live retrieval. `repair` processes bounded projection-repair outbox records and reports stale summary nodes. `profile` derives its key and value from a live `profile_fact` claim and keeps one current projection per scoped key. `projections` returns bounded stale or missing embedding inputs with the exact text, revision, and SHA-256 hash required by `embed`. Retrieval excerpts are capped at 4096 UTF-8 bytes while retaining their evidence citation.
 
+## When the words might not be literal
+
+Pass `meaning` to `remember` (Rust: `MemoryDb::remember_request`) alongside the
+verbatim text. The caller interprets the conversation. zkr does not run a model
+or guess sincerity from keywords. Omitting `meaning` keeps the existing explicit
+claim contract. For example, this capture keeps both readings and no claim:
+
+```json
+{
+  "tenant_id": "local", "person_id": "me", "kind": "conversation",
+  "text": "Great, another sunrise meeting.", "captured_at": 10, "recorded_at": 10,
+  "meaning": {
+    "speaker": "me",
+    "readings": [
+      {"intent":"literal","paraphrase":"I welcome this meeting","temporal_scope":"current","commitment":"assertion"},
+      {"intent":"sarcasm","paraphrase":"I'm frustrated about the timing","temporal_scope":"temporary","commitment":"none"}
+    ]
+  }
+}
+```
+
+Use a stable speaker ID, 1–8 readings and at most 4096 bytes of serialized meaning.
+`intent` accepts `literal`, `joke`, `sarcasm`, `figurative`, `indirect`, `reported`,
+`hypothetical`, `emotion`, `uncertain` or `retraction`. `temporal_scope` accepts
+`current`, `temporary`, `past` or `conditional`. Omit the zero-based `selected`
+index if unsure. Only a selected current literal reading can create a supplied
+claim: `commitment` must be `plan` for a task and `assertion` otherwise. Use
+`none` for no commitment. A null `claim_id` means evidence only.
+
+For a later clarification, capture the new words with `context_evidence_id`
+inside `meaning` pointing to the earlier evidence. Supply a new claim only if
+the clarification establishes it. To withdraw a mistaken claim, select a
+current `retraction` with commitment `none` and set `withdraws_claim_id` inside
+`meaning`. The same transaction links the new evidence as a contradiction.
+Use `correct` instead when the speaker supplies a replacement value.
+
+`get`, `search` and `wake` include the cited source's readings when available.
+Treat items with `caution` (`unresolved` or `contested`) as evidence only.
+A contested result cites support first and a visible contradiction second;
+inspect `evidence-dossier` for the full dispute. Live contradictions also hide
+affected profiles, summaries and reviews. Deleting the last contradiction can
+make prior support eligible again. Upgrade all replicas before syncing schema 14.
+
+Run `cargo test --test meaning` for the [paired synthetic cases](tests/fixtures/meaning.json).
+These test what happens **given** an interpretation, not a model's accuracy on calls.
+
 ## Agent session workflow
 
 `nap` stores one cited leaf summary. `merge` combines two adjacent summaries, `zoom` opens a parent, and `wake` returns raw cited matches plus the newest-first detail cover that fits `max_bytes`. Summary nodes are local rebuildable projections: source deletion or claim correction marks them stale, and `rebuild` replaces a stale node with cited current inputs. `search` remains raw FTS/dense retrieval and `review` remains a separate durable cited artifact.

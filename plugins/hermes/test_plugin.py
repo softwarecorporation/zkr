@@ -133,6 +133,52 @@ class PluginTest(unittest.TestCase):
             ],
         )
 
+    def test_store_passes_meaning_without_inventing_a_fact(self):
+        provider = plugin.ZkrMemoryProvider()
+        schemas = {s["name"]: s["parameters"] for s in provider.get_tool_schemas()}
+        self.assertNotIn("meaning", schemas["zkr_store"]["required"])
+        meaning_schema = schemas["zkr_store"]["properties"]["meaning"]
+        self.assertEqual(meaning_schema["required"], ["speaker", "readings"])
+        calls = []
+
+        def run(command, payload):
+            calls.append((command, payload))
+            return {"claim_id": None}
+
+        provider._run = run
+        reading = {
+            "intent": "uncertain", "paraphrase": "Maybe tea",
+            "temporal_scope": "current", "commitment": "none",
+        }
+        ambiguous = {"speaker": "user", "readings": [reading]}
+        withdrawal = {
+            "speaker": "user",
+            "readings": [{**reading, "intent": "retraction", "paraphrase": "I take it back"}],
+            "selected": 0, "withdraws_claim_id": "c1", "context_evidence_id": "e1",
+        }
+        for content, meaning in [("Maybe tea?", ambiguous), ("I take it back", withdrawal)]:
+            result = provider.handle_tool_call("zkr_store", {"content": content, "meaning": meaning})
+            self.assertIsNone(json.loads(result)["claim_id"])
+            command, payload = calls.pop()
+            self.assertEqual(command, "remember")
+            self.assertEqual(payload["text"], content)
+            self.assertEqual(payload["meaning"], meaning)
+            self.assertNotIn("claim", payload)
+
+        provider.handle_tool_call("zkr_store", {
+            "content": "Maybe tea?", "meaning": ambiguous, "claim_kind": "preference",
+        })
+        _, payload = calls.pop()
+        self.assertEqual(payload["meaning"], ambiguous)
+        self.assertEqual(payload["claim"]["kind"], "preference")
+
+    def test_prefetch_keeps_uncertainty_labels_with_citations(self):
+        provider = plugin.ZkrMemoryProvider()
+        for label in ["[Contested c1]", "[Unresolved e1]"]:
+            item = {"excerpt": f"{label} Tea", "evidence_ids": ["e1"]}
+            provider._run = lambda command, payload: {"items": [item]}
+            self.assertIn(f"{label} Tea [evidence: e1]", provider.prefetch("tea"))
+
     def test_project_and_dream_tool_mappings(self):
         provider = plugin.ZkrMemoryProvider()
         calls = []

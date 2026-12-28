@@ -89,6 +89,9 @@ impl SelfImprove {
                 enabled_features: Vec::new(),
             })?;
             for item in pack.items {
+                if item.caution.is_some() {
+                    continue;
+                }
                 let text = item.excerpt.trim().to_string();
                 if seen.insert(text.clone()) {
                     lessons.push(text);

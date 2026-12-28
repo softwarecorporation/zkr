@@ -240,9 +240,17 @@ fn apply_source(
 ) -> Result<()> {
     let source = &record.source;
     let kind = serde_json::to_string(&source.kind)?;
+    if let Some(m) = &record.meaning {
+        m.validate()?;
+    }
+    let meaning = record
+        .meaning
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let stored = transaction
         .query_row(
-            "SELECT ingestion_key, revision, kind, content, captured_at, recorded_at, deleted_at, feature_flag FROM sources WHERE id = ?1 AND tenant_id = ?2 AND person_id = ?3",
+            "SELECT ingestion_key, revision, kind, content, captured_at, recorded_at, deleted_at, feature_flag, meaning FROM sources WHERE id = ?1 AND tenant_id = ?2 AND person_id = ?3",
             params![source.id.0, source.tenant_id.0, source.person_id.0],
             |row| {
                 Ok((
@@ -254,14 +262,15 @@ fn apply_source(
                     row.get::<_, Timestamp>(5)?,
                     row.get::<_, Option<Timestamp>>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             },
         )
         .optional()?;
     let Some(stored) = stored else {
         transaction.execute(
-            "INSERT INTO sources(id, tenant_id, person_id, ingestion_key, revision, kind, content, captured_at, recorded_at, deleted_at, feature_flag) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![source.id.0, source.tenant_id.0, source.person_id.0, record.ingestion_key, source.revision, kind, source.content, source.captured_at, source.recorded_at, source.deleted_at, source.feature_flag],
+            "INSERT INTO sources(id, tenant_id, person_id, ingestion_key, revision, kind, content, captured_at, recorded_at, deleted_at, feature_flag, meaning) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![source.id.0, source.tenant_id.0, source.person_id.0, record.ingestion_key, source.revision, kind, source.content, source.captured_at, source.recorded_at, source.deleted_at, source.feature_flag, meaning],
         )?;
         if source.deleted_at.is_none() {
             transaction.execute(
@@ -277,6 +286,7 @@ fn apply_source(
         || stored.4 != source.captured_at
         || stored.5 != source.recorded_at
         || stored.7 != source.feature_flag
+        || stored.8 != meaning
     {
         return Err(Error::Invalid(format!(
             "applied source {} conflicts with the stored source payload",
@@ -310,6 +320,29 @@ fn apply_source(
 
 fn apply_source_origin(transaction: &Transaction<'_>, record: &SourceRecord) -> Result<()> {
     let source = &record.source;
+    if let Some(m) = &record.meaning {
+        if record.origin_evidence_id.is_none() {
+            return Err(Error::Invalid("meaning requires source evidence".into()));
+        }
+        if let Some(id) = &m.context_evidence_id {
+            require_evidence(transaction, &source.tenant_id, &source.person_id, id)?;
+        }
+        if let Some(id) = &m.withdraws_claim_id {
+            require_claim(transaction, &source.tenant_id, &source.person_id, id)?;
+        }
+        if let Some(id) = &record.origin_claim_id {
+            let kind: String = transaction.query_row(
+                "SELECT kind FROM claims WHERE id=?1 AND tenant_id=?2 AND person_id=?3",
+                params![id.0, source.tenant_id.0, source.person_id.0],
+                |row| row.get(0),
+            )?;
+            if !m.allows(&lifecycle::claim_kind(&kind)?) {
+                return Err(Error::Invalid(
+                    "interpretation does not support applied claim".into(),
+                ));
+            }
+        }
+    }
     if record.origin_evidence_id.is_none() && record.origin_claim_id.is_none() {
         return Ok(());
     }

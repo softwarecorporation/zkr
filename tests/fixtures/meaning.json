@@ -1,0 +1,121 @@
+{
+  "pairs": [
+    {
+      "case": "sarcasm", "value": "sunrise meetings",
+      "text": "Oh great, sunrise meetings. Who needs sleep?",
+      "control": "Oh great, sunrise meetings! I prefer them because I start early.",
+      "selected": 1,
+      "readings": [
+        {"intent":"literal","paraphrase":"I prefer sunrise meetings","temporal_scope":"current","commitment":"assertion"},
+        {"intent":"sarcasm","paraphrase":"I'm complaining about the early start","temporal_scope":"current","commitment":"none"}
+      ]
+    },
+    {
+      "case": "joke", "value": "buy an island", "task": true,
+      "text": "I'll buy an island with my three cents of interest.",
+      "control": "I'll buy an island. My offer was accepted and closing is Friday.",
+      "selected": 0,
+      "readings": [{"intent":"joke","paraphrase":"The interest payment was comically small","temporal_scope":"current","commitment":"none"}]
+    },
+    {
+      "case": "metaphor", "value": "build a bridge", "task": true,
+      "text": "I'll build a bridge between sales and support.",
+      "control": "I'll build a bridge between the two garden paths.",
+      "selected": 0,
+      "readings": [{"intent":"figurative","paraphrase":"I plan to improve cooperation","temporal_scope":"current","commitment":"plan"}]
+    },
+    {
+      "case": "indirect request", "value": "close the window", "task": true,
+      "text": "Could someone close the window? It's freezing.",
+      "control": "It's freezing. I'll close the window myself.",
+      "selected": 0,
+      "readings": [{"intent":"indirect","paraphrase":"I'm asking someone else for help","temporal_scope":"current","commitment":"none"}]
+    },
+    {
+      "case": "attribution", "value": "aisle seats",
+      "text": "My sister said, 'I prefer aisle seats.'",
+      "control": "I told my sister, 'I prefer aisle seats.' That's still my preference.",
+      "selected": 0,
+      "readings": [{"intent":"reported","paraphrase":"My sister prefers aisle seats","temporal_scope":"current","commitment":"assertion"}]
+    },
+    {
+      "case": "emotion", "value": "quit the choir", "task": true,
+      "text": "I'm so angry I could quit the choir!",
+      "control": "I'm still angry, but I've decided. I'll quit the choir on Monday.",
+      "selected": 0,
+      "readings": [{"intent":"emotion","paraphrase":"I'm venting about rehearsal","temporal_scope":"temporary","commitment":"none"}]
+    },
+    {
+      "case": "historical", "value": "night shifts",
+      "text": "Back at the clinic I preferred night shifts.",
+      "control": "I still prefer night shifts, just as I did at the clinic.",
+      "selected": 0,
+      "readings": [{"intent":"literal","paraphrase":"I preferred night shifts at a former job","temporal_scope":"past","commitment":"assertion"}]
+    },
+    {
+      "case": "temporary", "value": "decaf",
+      "text": "Just for today I'd prefer decaf before the scan.",
+      "control": "I prefer decaf every day, scan or no scan.",
+      "selected": 0,
+      "readings": [{"intent":"literal","paraphrase":"I prefer decaf for today only","temporal_scope":"temporary","commitment":"assertion"}]
+    },
+    {
+      "case": "hypothetical", "value": "move to Oslo", "task": true,
+      "text": "If I won the lottery I'd move to Oslo.",
+      "control": "I won the lottery. I've signed a lease and will move to Oslo.",
+      "selected": 0,
+      "readings": [{"intent":"hypothetical","paraphrase":"I'm imagining living in Oslo","temporal_scope":"conditional","commitment":"none"}]
+    },
+    {
+      "case": "conditional plan", "value": "rent a van", "task": true,
+      "text": "I'll rent a van if the train gets cancelled.",
+      "control": "The train was cancelled. I'll rent a van.",
+      "selected": 0,
+      "readings": [{"intent":"literal","paraphrase":"I'll rent a van only if the train gets cancelled","temporal_scope":"conditional","commitment":"plan"}]
+    },
+    {
+      "case": "uncertain", "value": "paper tickets",
+      "text": "Maybe I prefer paper tickets? I can't tell yet.",
+      "control": "I've tried both. I prefer paper tickets.",
+      "selected": 0,
+      "readings": [{"intent":"uncertain","paraphrase":"I haven't decided on a ticket format","temporal_scope":"current","commitment":"none"}]
+    },
+    {
+      "case": "literal question", "value": "green tea",
+      "text": "Did I say I prefer green tea?",
+      "control": "Yes, I prefer green tea.",
+      "selected": 0,
+      "readings": [{"intent":"literal","paraphrase":"I'm asking what I said about tea","temporal_scope":"current","commitment":"none"}]
+    },
+    {
+      "case": "ambiguous", "value": "overnight trains",
+      "text": "Overnight trains, my favorite.",
+      "control": "Overnight trains, my favorite. I mean it; I sleep well on them.",
+      "readings": [
+        {"intent":"literal","paraphrase":"I prefer overnight trains","temporal_scope":"current","commitment":"assertion"},
+        {"intent":"sarcasm","paraphrase":"I'm mocking the idea of sleeping on a train","temporal_scope":"current","commitment":"none"}
+      ]
+    },
+    {
+      "case": "unconfirmed single reading", "value": "ceramic mugs",
+      "text": "Ceramic mugs would be nice.",
+      "control": "I prefer ceramic mugs.",
+      "readings": [{"intent":"literal","paraphrase":"I prefer ceramic mugs","temporal_scope":"current","commitment":"assertion"}]
+    }
+  ],
+  "delayed": {
+    "value": "remote work",
+    "text": "Remote work forever!",
+    "readings": [
+      {"intent":"joke","paraphrase":"I'm joking about never leaving home","temporal_scope":"current","commitment":"none"},
+      {"intent":"literal","paraphrase":"I prefer remote work","temporal_scope":"current","commitment":"assertion"}
+    ],
+    "denial": "About yesterday: remote work forever was a joke, not my preference.",
+    "confirmation": "About yesterday: I really do prefer remote work."
+  },
+  "revision": {
+    "text": "My home base is Lisbon.", "value": "Lisbon",
+    "withdrawal": "I take that back. Lisbon was a joke. Don't assume where I'm based.",
+    "change": "I changed my mind and moved my home base to Riga.", "replacement": "Riga"
+  }
+}

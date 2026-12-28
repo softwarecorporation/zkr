@@ -262,6 +262,13 @@ fn json_cli_stores_a_profile_and_explicit_contradiction() {
         }),
     );
     assert_eq!(profile["key"], "employer");
+    let scope = json!({ "tenant_id": "tenant", "person_id": "person", "limit": 10 });
+    assert_eq!(run(database, "profiles", scope.clone())[0]["value"], "Acme");
+    run(
+        database,
+        "nap",
+        json!({"tenant_id":"tenant", "person_id":"person", "summary":"Sam works at Acme", "evidence_ids":[profile_claim["evidence_id"]], "recorded_at":11}),
+    );
     let contradiction = run(
         database,
         "remember",
@@ -289,18 +296,62 @@ fn json_cli_stores_a_profile_and_explicit_contradiction() {
         )["ok"],
         true
     );
+    assert_eq!(run(database, "profiles", scope), json!([]));
+    let mut query = json!({"tenant_id":"tenant", "person_id":"person", "query":"employer"});
+    let wake = run(database, "wake", query.clone());
+    assert_eq!(wake["summaries"], json!([]));
+    assert_eq!(wake["items"][0]["caution"], "contested");
     assert_eq!(
-        run(
-            database,
-            "profiles",
-            json!({ "tenant_id": "tenant", "person_id": "person", "limit": 10 }),
-        )
-        .as_array()
-        .unwrap()
-        .len(),
-        1
+        wake["items"][0]["evidence_ids"],
+        json!([profile_claim["evidence_id"], contradiction["evidence_id"]])
+    );
+    query["as_of"] = json!({"valid_at":11,"recorded_at":11});
+    assert_eq!(
+        run(database, "search", query)["items"][0]["excerpt"],
+        "Sam employer Acme"
     );
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn interpretation_replay_keeps_alternatives_scoped_and_out_of_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.db");
+    let replica = dir.path().join("replica.db");
+    let (db, copy) = (origin.to_str().unwrap(), replica.to_str().unwrap());
+    let mut input = json!({"tenant_id":"t","person_id":"p","kind":"conversation","text":"Great, a red-eye.",
+        "captured_at":1,"recorded_at":1,"ingestion_key":"turn-1",
+        "meaning":{"speaker":"p","readings":[
+            {"intent":"literal","paraphrase":"I welcome this flight","commitment":"assertion","temporal_scope":"current"},
+            {"intent":"sarcasm","paraphrase":"I dread this flight","commitment":"none","temporal_scope":"temporary"}]}});
+    let saved = run(db, "remember", input.clone());
+    assert_eq!(run(db, "remember", input.clone()), saved);
+    input["meaning"]["selected"] = json!(1);
+    assert!(run_failure(db, "remember", input.clone()).contains("conflicts"));
+    input["person_id"] = json!("other");
+    input["meaning"]["context_evidence_id"] = saved["evidence_id"].clone();
+    assert!(run_failure(db, "remember", input).contains("not found"));
+    let page = run(
+        db,
+        "export",
+        json!({"tenant_id":"t","person_id":"p","export_format":1}),
+    );
+    run(
+        copy,
+        "apply",
+        json!({"tenant_id":"t","person_id":"p","export_format":1,"commits":page["commits"]}),
+    );
+    let query = json!({"tenant_id":"t","person_id":"p","query":"red"});
+    let result = run(copy, "search", query.clone());
+    assert_eq!(result, run(db, "search", query));
+    assert_eq!(
+        result["items"][0]["meaning"]["readings"][1]["paraphrase"],
+        "I dread this flight"
+    );
+    assert_eq!(result["items"][0]["caution"], "unresolved");
+    for command in ["nap", "review"] {
+        assert!(run_failure(copy,command,json!({"tenant_id":"t","person_id":"p","day":"2026-12-28","recorded_at":2,"summary":"Likes red-eyes", "evidence_ids":[saved["evidence_id"]]})).contains("unavailable"));
+    }
 }
 
 #[test]

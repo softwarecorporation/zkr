@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Value } from "typebox/value";
 import { resolveZkrExecutable, runZkr, ZKR_COMMAND_FAILED } from "./cli.ts";
 import { tools, ZkrMemoryHost, zkrPlugin } from "./index.ts";
 
@@ -139,6 +140,55 @@ describe("zkr OpenClaw tools", () => {
     expect(
       (search!.parameters as { properties: object }).properties,
     ).not.toHaveProperty("tenant_id");
+  });
+
+  test("store accepts ordinary evidence and forwards optional meaning to remember", async () => {
+    const calls: unknown[] = [];
+    const store = tools({}, async (command, payload) => {
+      calls.push([command, payload]);
+      return { claim_id: null };
+    }).find((tool) => tool.name === "zkr_store")!;
+    const evidence = {
+      kind: "conversation",
+      text: "Great, another meeting.",
+      captured_at: 10,
+      recorded_at: 11,
+    };
+    const reading = {
+      intent: "sarcasm",
+      paraphrase: "Another meeting is unwelcome",
+      temporal_scope: "current",
+      commitment: "none",
+    };
+    const meaning = { speaker: "user", readings: [reading] };
+    const withdrawal = {
+      ...meaning,
+      readings: [
+        { ...reading, intent: "retraction", paraphrase: "I take it back" },
+      ],
+      selected: 0,
+      context_evidence_id: "e1",
+      withdraws_claim_id: "c1",
+    };
+    expect(Value.Check(store.parameters, evidence)).toBe(true);
+    expect(
+      Value.Check(store.parameters, {
+        ...evidence,
+        meaning: { ...meaning, selected: -1 },
+      }),
+    ).toBe(false);
+    for (const input of [
+      { ...evidence, meaning },
+      { ...evidence, text: "I take it back", meaning: withdrawal },
+    ]) {
+      expect(Value.Check(store.parameters, input)).toBe(true);
+      const response = await store.execute("call", input);
+      expect(response.details).toEqual({ claim_id: null });
+      expect(calls.pop()).toEqual([
+        "remember",
+        { ...input, tenant_id: "openclaw", person_id: "default" },
+      ]);
+    }
   });
 
   test("requires explicit bitemporal fields in write contracts", () => {
@@ -479,6 +529,24 @@ describe("zkr OpenClaw tools", () => {
 });
 
 describe("zkr OpenClaw memory capability", () => {
+  test("keeps uncertainty labels on search and paginated reads", async () => {
+    for (const label of ["[Contested c1]", "[Unresolved e1]"]) {
+      const item = {
+        memory: { kind: "source", id: "s1" },
+        excerpt: `${label} First line\nSecond line`,
+        relevance_basis_points: 9000,
+        evidence_ids: ["e1"],
+      };
+      const manager = new ZkrMemoryHost({}, async (command) =>
+        command === "get" ? item : { items: [item] },
+      ).manager("agent");
+      const [match] = await manager.search("line");
+      expect(match!.snippet).toBe(item.excerpt);
+      const page = await manager.readFile({ relPath: match!.path, from: 2 });
+      expect(page.text).toBe(`${label} Second line`);
+    }
+  });
+
   test("implements native search and exact reads over the CLI", async () => {
     const item = {
       memory: { kind: "claim", id: "c-1" },

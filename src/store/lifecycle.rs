@@ -17,6 +17,24 @@ impl MemoryDb {
         input: RememberInput,
         locator: Option<TranscriptLocator>,
     ) -> Result<Remembered> {
+        self.remember_request(RememberRequest {
+            memory: input,
+            locator,
+            meaning: None,
+        })
+    }
+
+    pub fn remember_request(&mut self, request: RememberRequest) -> Result<Remembered> {
+        let RememberRequest {
+            memory: mut input,
+            locator,
+            meaning,
+        } = request;
+        if let Some(m) = &meaning {
+            m.validate()?;
+            input.claim = input.claim.filter(|claim| m.allows(&claim.kind));
+        }
+        let meaning_json = meaning.as_ref().map(serde_json::to_string).transpose()?;
         require_scope(&input.tenant_id, &input.person_id)?;
         require_text("text", &input.text)?;
         require_aliases(&input.aliases)?;
@@ -31,8 +49,8 @@ impl MemoryDb {
         let evidence_id = EvidenceId(new_id(&transaction)?);
         let kind = serde_json::to_string(&input.kind)?;
         let inserted = transaction.execute(
-            "INSERT OR IGNORE INTO sources(id, tenant_id, person_id, ingestion_key, revision, kind, content, captured_at, recorded_at, feature_flag) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9)",
-            params![source_id.0, input.tenant_id.0, input.person_id.0, input.ingestion_key, kind, input.text, input.captured_at, input.recorded_at, input.feature_flag],
+            "INSERT OR IGNORE INTO sources(id, tenant_id, person_id, ingestion_key, revision, kind, content, captured_at, recorded_at, feature_flag, meaning) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![source_id.0, input.tenant_id.0, input.person_id.0, input.ingestion_key, kind, input.text, input.captured_at, input.recorded_at, input.feature_flag, meaning_json],
         )?;
         if inserted == 0 {
             let replay = transaction.query_row(
@@ -95,7 +113,13 @@ impl MemoryDb {
                     claim_kind_name(&claim.kind),
                 )
             });
-            if replay.1 != kind
+            let stored_meaning: Option<String> = transaction.query_row(
+                "SELECT meaning FROM sources WHERE id=?1",
+                [&replay.0.source_id.0],
+                |row| row.get(0),
+            )?;
+            if stored_meaning != meaning_json
+                || replay.1 != kind
                 || replay.2 != input.text
                 || replay.3 != input.captured_at
                 || replay.4 != input.recorded_at
@@ -109,6 +133,9 @@ impl MemoryDb {
             }
             transaction.commit()?;
             return Ok(replay.0);
+        }
+        if let Some(m) = &meaning {
+            m.check_context(&transaction, &input)?;
         }
         transaction.execute(
             "INSERT INTO source_fts(source_id, tenant_id, person_id, content) VALUES(?1, ?2, ?3, ?4)",
@@ -172,6 +199,18 @@ impl MemoryDb {
                 &input.tenant_id,
                 &input.person_id,
                 claim_id,
+                &evidence_id,
+            )?));
+        }
+        if let Some(id) = meaning.and_then(|m| m.withdraws_claim_id) {
+            transaction.execute(r#"INSERT INTO claim_evidence(tenant_id, person_id, claim_id, evidence_id, relation, confidence_basis_points)
+                VALUES(?1, ?2, ?3, ?4, '"contradicts"', 10000)"#,
+                params![input.tenant_id.0, input.person_id.0, id.0, evidence_id.0])?;
+            records.push(ExportRecord::ClaimEvidence(claim_evidence_record(
+                &transaction,
+                &input.tenant_id,
+                &input.person_id,
+                &id,
                 &evidence_id,
             )?));
         }
@@ -459,7 +498,11 @@ impl MemoryDb {
             params![input.claim_id.0, input.tenant_id.0, input.person_id.0],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-        if current.2 != "accepted" {
+        let contested: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contested_claims WHERE tenant_id=?1 AND person_id=?2 AND claim_id=?3)",
+            params![input.tenant_id.0, input.person_id.0, input.claim_id.0], |row| row.get(0),
+        )?;
+        if current.2 != "accepted" || contested {
             return Err(Error::Invalid(
                 "promotion requires an active claim".to_owned(),
             ));
@@ -621,6 +664,12 @@ impl MemoryDb {
                 "claim evidence link conflicts with existing payload".to_owned(),
             ));
         }
+        if input.relation == EvidenceRelation::Supports && transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM uncertain_evidence WHERE tenant_id=?1 AND person_id=?2 AND evidence_id=?3)",
+            params![input.tenant_id.0, input.person_id.0, input.evidence_id.0], |row| row.get::<_,bool>(0),
+        )? {
+            return Err(Error::Invalid("uncertain evidence cannot support a claim".into()));
+        }
         transaction.execute(
             "INSERT INTO claim_evidence(tenant_id, person_id, claim_id, evidence_id, relation, confidence_basis_points) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![input.tenant_id.0, input.person_id.0, input.claim_id.0, input.evidence_id.0, relation, input.confidence_basis_points],
@@ -652,7 +701,8 @@ impl MemoryDb {
         let transaction = self.connection.transaction()?;
         let claim = transaction
             .query_row(
-            "SELECT predicate, value, recorded_from FROM claims WHERE id = ?1 AND tenant_id = ?2 AND person_id = ?3 AND kind = 'profile_fact' AND status = 'accepted' AND valid_until IS NULL AND recorded_until IS NULL",
+            "SELECT predicate, value, recorded_from FROM claims WHERE id = ?1 AND tenant_id = ?2 AND person_id = ?3 AND kind = 'profile_fact' AND status = 'accepted' AND valid_until IS NULL AND recorded_until IS NULL AND tier != 'archive' AND processing_state='processed'
+             AND NOT EXISTS (SELECT 1 FROM contested_claims WHERE claim_id=?1 AND tenant_id=?2 AND person_id=?3)",
             params![input.claim_id.0, input.tenant_id.0, input.person_id.0],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Timestamp>(2)?)),
         )
@@ -740,7 +790,8 @@ impl MemoryDb {
     pub fn profiles(&self, input: ProfilesInput) -> Result<Vec<ProfileEntry>> {
         require_scope(&input.tenant_id, &input.person_id)?;
         let mut statement = self.connection.prepare(
-            "SELECT p.id, p.key, p.value, p.stability, p.claim_id, p.recorded_at FROM profile_entries p JOIN claims c ON c.id = p.claim_id AND c.tenant_id = p.tenant_id AND c.person_id = p.person_id WHERE p.tenant_id = ?1 AND p.person_id = ?2 AND c.kind = 'profile_fact' AND c.status = 'accepted' AND c.valid_until IS NULL AND c.recorded_until IS NULL ORDER BY p.recorded_at DESC, p.id LIMIT ?3",
+            "SELECT p.id, p.key, p.value, p.stability, p.claim_id, p.recorded_at FROM profile_entries p JOIN claims c ON c.id = p.claim_id AND c.tenant_id = p.tenant_id AND c.person_id = p.person_id WHERE p.tenant_id = ?1 AND p.person_id = ?2 AND c.kind = 'profile_fact' AND c.status = 'accepted' AND c.valid_until IS NULL AND c.recorded_until IS NULL AND c.tier != 'archive' AND c.processing_state='processed'
+             AND NOT EXISTS (SELECT 1 FROM contested_claims WHERE claim_id=c.id AND tenant_id=?1 AND person_id=?2) ORDER BY p.recorded_at DESC, p.id LIMIT ?3",
         )?;
         let rows = statement.query_map(
             params![
@@ -780,7 +831,8 @@ impl MemoryDb {
             let mut missing_stmt = transaction.prepare_cached(
                 "SELECT value FROM json_each(?1) \
                  EXCEPT \
-                 SELECT id FROM evidence WHERE tenant_id = ?2 AND person_id = ?3 AND deleted_at IS NULL",
+                 SELECT id FROM evidence e WHERE tenant_id = ?2 AND person_id = ?3 AND deleted_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM uncertain_evidence WHERE tenant_id=?2 AND person_id=?3 AND evidence_id=e.id)",
             )?;
             let mut missing_ids = missing_stmt.query_map(
                 params![evidence_ids_json, input.tenant_id.0, input.person_id.0],
@@ -826,7 +878,9 @@ impl MemoryDb {
     pub fn reviews(&self, input: ReviewsInput) -> Result<Vec<ReviewRecord>> {
         require_scope(&input.tenant_id, &input.person_id)?;
         let mut statement = self.connection.prepare(
-            "SELECT id, day, summary, evidence_ids, recorded_at FROM daily_reviews WHERE tenant_id = ?1 AND person_id = ?2 ORDER BY day DESC, recorded_at DESC LIMIT ?3",
+            "SELECT id, day, summary, evidence_ids, recorded_at FROM daily_reviews r WHERE tenant_id = ?1 AND person_id = ?2
+             AND NOT EXISTS (SELECT 1 FROM json_each(r.evidence_ids) j JOIN uncertain_evidence u ON u.evidence_id=j.value WHERE u.tenant_id=?1 AND u.person_id=?2)
+             ORDER BY day DESC, recorded_at DESC LIMIT ?3",
         )?;
         let rows = statement.query_map(
             params![
@@ -911,7 +965,7 @@ pub(super) fn processing_state_name(state: &MemoryProcessingState) -> &'static s
     }
 }
 
-fn claim_kind(value: &str) -> Result<ClaimKind> {
+pub(super) fn claim_kind(value: &str) -> Result<ClaimKind> {
     match value {
         "fact" => Ok(ClaimKind::Fact),
         "profile_fact" => Ok(ClaimKind::ProfileFact),

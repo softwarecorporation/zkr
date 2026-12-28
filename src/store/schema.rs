@@ -4,7 +4,7 @@ use super::export::{
 use super::*;
 use rusqlite::{Transaction, TransactionBehavior};
 
-pub(super) const SCHEMA_VERSION: i64 = 13;
+pub(super) const SCHEMA_VERSION: i64 = 14;
 pub(super) const CLAIM_TIME_INTERVAL_ERROR: &str = "invalid claim half-open time interval";
 
 pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
@@ -23,6 +23,8 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
         migrate_v1(&transaction)?;
     }
     repair_v1_shape(&transaction)?;
+    // Legacy ledger backfill reads the current source shape.
+    ensure_column(&transaction, "sources", "meaning", "TEXT")?;
     if version < 2 {
         migrate_v2(&transaction)?;
     }
@@ -58,6 +60,25 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
     }
     if version < 13 {
         migrate_v13(&transaction)?;
+    }
+    if version < 14 {
+        transaction.execute_batch(r#"
+            CREATE INDEX IF NOT EXISTS evidence_claim_links ON claim_evidence(tenant_id, person_id, evidence_id, relation);
+            CREATE INDEX IF NOT EXISTS interpreted_evidence ON sources(tenant_id, person_id, origin_evidence_id) WHERE meaning IS NOT NULL;
+            CREATE VIEW IF NOT EXISTS contested_claims AS
+              SELECT ce.tenant_id, ce.person_id, ce.claim_id
+              FROM claim_evidence ce
+              JOIN evidence e ON e.id=ce.evidence_id AND e.tenant_id=ce.tenant_id AND e.person_id=ce.person_id
+              JOIN sources s ON s.id=e.source_id AND s.tenant_id=e.tenant_id AND s.person_id=e.person_id
+              WHERE ce.relation='"contradicts"' AND e.deleted_at IS NULL AND s.deleted_at IS NULL AND s.feature_flag IS NULL;
+            CREATE VIEW IF NOT EXISTS uncertain_evidence AS
+              SELECT tenant_id, person_id, origin_evidence_id AS evidence_id FROM sources
+              WHERE meaning IS NOT NULL AND origin_claim_id IS NULL AND deleted_at IS NULL
+              UNION ALL
+              SELECT ce.tenant_id, ce.person_id, ce.evidence_id FROM claim_evidence ce
+              JOIN contested_claims cc ON cc.claim_id=ce.claim_id AND cc.tenant_id=ce.tenant_id AND cc.person_id=ce.person_id
+              WHERE ce.relation='"supports"';
+        "#)?;
     }
     set_version(&transaction, SCHEMA_VERSION)?;
     transaction.commit()?;
@@ -401,6 +422,7 @@ fn ensure_column(
     let alter_stmt = match (table, column, definition) {
         ("sources", "ingestion_key", "TEXT") => "ALTER TABLE sources ADD COLUMN ingestion_key TEXT",
         ("sources", "feature_flag", "TEXT") => "ALTER TABLE sources ADD COLUMN feature_flag TEXT",
+        ("sources", "meaning", "TEXT") => "ALTER TABLE sources ADD COLUMN meaning TEXT",
         ("sources", "origin_evidence_id", "TEXT") => {
             "ALTER TABLE sources ADD COLUMN origin_evidence_id TEXT"
         }

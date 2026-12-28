@@ -500,6 +500,7 @@ fn test_record_identity_source() {
     use crate::store::apply::record_identity;
 
     let source_record = ExportRecord::Source(SourceRecord {
+        meaning: None,
         source: Source {
             id: SourceId("src-1".into()),
             tenant_id: TenantId("tenant-1".into()),

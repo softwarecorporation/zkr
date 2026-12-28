@@ -13,6 +13,7 @@ mod dossier;
 mod embeddings;
 mod export;
 mod lifecycle;
+mod meaning;
 mod projects;
 mod repair;
 mod retrieval;
@@ -22,6 +23,7 @@ mod utils;
 
 pub use dossier::*;
 use embeddings::*;
+pub use meaning::*;
 pub use projects::*;
 #[cfg(test)]
 use retrieval::MAX_EXCERPT_BYTES;
@@ -184,6 +186,7 @@ pub struct EvidenceLocatorInput {
 pub struct RememberRequest {
     #[serde(flatten)]
     pub memory: RememberInput,
+    pub meaning: Option<Meaning>,
     #[serde(default)]
     pub locator: Option<TranscriptLocator>,
 }
@@ -465,6 +468,8 @@ pub struct Zoomed {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SourceRecord {
     pub source: Source,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meaning: Option<Meaning>,
     pub ingestion_key: Option<String>,
     pub origin_evidence_id: Option<EvidenceId>,
     pub origin_claim_id: Option<ClaimId>,

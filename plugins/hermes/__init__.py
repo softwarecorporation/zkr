@@ -58,6 +58,44 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
     }
 
 
+_MEANING = {
+    "type": "object",
+    "properties": {
+        "speaker": {"type": "string", "minLength": 1},
+        "readings": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "intent": {
+                        "type": "string",
+                        "enum": [
+                            "literal", "sarcasm", "joke", "figurative", "indirect",
+                            "hypothetical", "reported", "emotion", "uncertain", "retraction",
+                        ],
+                    },
+                    "paraphrase": {"type": "string", "minLength": 1},
+                    "temporal_scope": {
+                        "type": "string",
+                        "enum": ["current", "temporary", "past", "conditional"],
+                    },
+                    "commitment": {"type": "string", "enum": ["assertion", "plan", "none"]},
+                },
+                "required": ["intent", "paraphrase", "temporal_scope", "commitment"],
+                "additionalProperties": False,
+            },
+        },
+        "selected": {"type": "integer", "minimum": 0},
+        "context_evidence_id": {"type": "string", "minLength": 1},
+        "withdraws_claim_id": {"type": "string", "minLength": 1},
+    },
+    "required": ["speaker", "readings"],
+    "additionalProperties": False,
+}
+
+
 SCHEMAS = [
     _schema(
         "zkr_search",
@@ -70,9 +108,14 @@ SCHEMAS = [
     ),
     _schema(
         "zkr_store",
-        "Store an explicit fact, preference, decision, or event with source evidence.",
+        "Store verbatim evidence and an optional claim. Supply meaning for uncertain or nonliteral speech and takebacks. "
+        "List plausible readings; omit selected when ambiguous, otherwise use a zero-based index. "
+        "With meaning, set claim_kind only for a selected current literal assertion (preference or profile_fact) "
+        "or a selected current literal plan (task). For a takeback, select a current retraction with commitment none, "
+        "set withdraws_claim_id to the prior claim ID and omit claim_kind. A null claim_id means no new claim.",
         {
             "content": {"type": "string", "description": "The source evidence to remember."},
+            "meaning": _MEANING,
             "subject": {"type": "string", "description": "Who or what the memory describes."},
             "predicate": {"type": "string", "description": "The relationship or property."},
             "value": {"type": "string", "description": "The normalized remembered value."},
@@ -317,7 +360,9 @@ class ZkrMemoryProvider(MemoryProvider):
         return (
             "# zkr Memory\n"
             "Search before answering questions about the user. Store only durable facts, preferences, "
-            "decisions, and events. Cite evidence IDs. Use correction instead of overwriting history."
+            "decisions, and events. Cite evidence IDs. Keep [Contested ...] and [Unresolved ...] labels "
+            "when quoting memory; do not treat those excerpts as settled facts. Use zkr_correct for a "
+            "replacement value and zkr_store with meaning for a takeback without a replacement."
         )
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
@@ -363,22 +408,23 @@ class ZkrMemoryProvider(MemoryProvider):
                 valid_from = int(args.get("valid_from", captured_at))
                 recorded_at = int(args.get("recorded_at", now))
                 content = str(args["content"])
-                result = self._run(
-                    "remember",
-                    {
-                        "kind": args.get("source_kind", "conversation"),
-                        "text": content,
-                        "captured_at": captured_at,
-                        "recorded_at": recorded_at,
-                        "claim": {
-                            "subject": args.get("subject", "user"),
-                            "predicate": args.get("predicate", "remembers"),
-                            "value": args.get("value", content),
-                            "kind": args.get("claim_kind", "fact"),
-                            "valid_from": valid_from,
-                        },
-                    },
-                )
+                memory = {
+                    "kind": args.get("source_kind", "conversation"),
+                    "text": content,
+                    "captured_at": captured_at,
+                    "recorded_at": recorded_at,
+                }
+                if "meaning" in args:
+                    memory["meaning"] = args["meaning"]
+                if "meaning" not in args or "claim_kind" in args:
+                    memory["claim"] = {
+                        "subject": args.get("subject", "user"),
+                        "predicate": args.get("predicate", "remembers"),
+                        "value": args.get("value", content),
+                        "kind": args.get("claim_kind", "fact"),
+                        "valid_from": valid_from,
+                    }
+                result = self._run("remember", memory)
             elif tool_name == "zkr_correct":
                 result = self._run(
                     "correct",

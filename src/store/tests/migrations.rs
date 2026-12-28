@@ -51,7 +51,7 @@ fn retrieval_stats_is_a_scoped_empty_projection_on_new_databases() {
         .connection
         .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     let columns = db
         .connection
         .prepare("SELECT name FROM pragma_table_info('retrieval_stats') ORDER BY cid")
@@ -90,7 +90,7 @@ fn new_database_accepts_point_locators() {
         .connection
         .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
 
     let remembered = db
         .remember_with_locator(
@@ -251,7 +251,7 @@ fn migration_is_idempotent_for_supported_schema_versions() {
             .connection
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap();
-        assert_eq!(actual, 13);
+        assert_eq!(actual, 14);
         assert_migrated_legacy_schema(&db, version);
     }
 }

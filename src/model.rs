@@ -214,10 +214,21 @@ pub struct RetrievalPack {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RetrievalItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meaning: Option<crate::Meaning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caution: Option<Caution>,
     pub memory: MemoryRef,
     pub excerpt: String,
     pub relevance_basis_points: u16,
     pub evidence_ids: Vec<EvidenceId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Caution {
+    Unresolved,
+    Contested,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -1,3 +1,4 @@
+use super::summaries::CERTAIN_SUMMARY;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -573,6 +574,10 @@ impl MemoryDb {
              AND c.tier IN ('short_term','long_term') AND c.processing_state='processed'
              AND ce.relation='\"supports\"' AND e.deleted_at IS NULL AND s.deleted_at IS NULL
              AND s.feature_flag IS NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM uncertain_evidence u
+                 WHERE u.tenant_id = e.tenant_id AND u.person_id = e.person_id AND u.evidence_id = e.id
+             )
              GROUP BY c.id ORDER BY c.recorded_from DESC,c.id",
         )?;
         let rows = statement.query_map(params![tenant_id.0, person_id.0], |row| {
@@ -969,6 +974,10 @@ impl MemoryDb {
                AND c.tier IN ('short_term', 'long_term') AND c.processing_state = 'processed'
                AND ce.relation = '\"supports\"' AND e.deleted_at IS NULL AND s.deleted_at IS NULL
                AND s.feature_flag IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM uncertain_evidence u
+                   WHERE u.tenant_id = e.tenant_id AND u.person_id = e.person_id AND u.evidence_id = e.id
+               )
              GROUP BY c.id
              ORDER BY c.recorded_from DESC, c.id",
         )?;
@@ -1488,15 +1497,13 @@ impl MemoryDb {
         let mut contradiction_stmt = self.connection.prepare(
             "SELECT c.id
              FROM claims c
-             JOIN claim_evidence ce ON ce.claim_id = c.id AND ce.tenant_id = c.tenant_id AND ce.person_id = c.person_id
-             JOIN evidence e ON e.id = ce.evidence_id AND e.tenant_id = ce.tenant_id AND e.person_id = ce.person_id
-             JOIN sources s ON s.id = e.source_id AND s.tenant_id = e.tenant_id AND s.person_id = e.person_id
              WHERE c.tenant_id = ?1 AND c.person_id = ?2
                AND c.status = 'accepted' AND c.valid_until IS NULL AND c.recorded_until IS NULL
                AND c.tier IN ('short_term', 'long_term') AND c.processing_state = 'processed'
-               AND ce.relation = '\"contradicts\"' AND e.deleted_at IS NULL AND s.deleted_at IS NULL
-               AND s.feature_flag IS NULL
-             GROUP BY c.id
+               AND EXISTS (
+                   SELECT 1 FROM contested_claims cc
+                   WHERE cc.tenant_id = c.tenant_id AND cc.person_id = c.person_id AND cc.claim_id = c.id
+               )
              ORDER BY c.recorded_from DESC, c.id
              LIMIT ?3",
         )?;
@@ -1514,20 +1521,24 @@ impl MemoryDb {
             .map(|c| c.id.clone())
             .collect();
 
-        let mut unsummarized_stmt = self.connection.prepare(
+        let mut unsummarized_stmt = self.connection.prepare(&format!(
             "SELECT e.id
              FROM evidence e
              JOIN sources s ON s.id = e.source_id AND s.tenant_id = e.tenant_id AND s.person_id = e.person_id
              WHERE e.tenant_id = ?1 AND e.person_id = ?2
                AND e.deleted_at IS NULL AND s.deleted_at IS NULL AND s.feature_flag IS NULL
                AND NOT EXISTS (
+                   SELECT 1 FROM uncertain_evidence u
+                   WHERE u.tenant_id = e.tenant_id AND u.person_id = e.person_id AND u.evidence_id = e.id
+               )
+               AND NOT EXISTS (
                    SELECT 1 FROM summary_nodes sn JOIN json_each(sn.evidence_ids) cited
                    WHERE sn.tenant_id = e.tenant_id AND sn.person_id = e.person_id
-                     AND sn.stale_at IS NULL AND cited.value = e.id
+                     AND sn.stale_at IS NULL AND cited.value = e.id AND {CERTAIN_SUMMARY}
                )
              ORDER BY e.recorded_at DESC, e.id
-             LIMIT ?3",
-        )?;
+             LIMIT ?3"
+        ))?;
         let unsummarized_evidence_ids = unsummarized_stmt
             .query_map(
                 params![input.tenant_id.0, input.person_id.0, limit as i64],
@@ -1535,11 +1546,11 @@ impl MemoryDb {
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut stale_summary_stmt = self.connection.prepare(
+        let mut stale_summary_stmt = self.connection.prepare(&format!(
             "SELECT sn.id
              FROM summary_nodes sn
              WHERE sn.tenant_id = ?1 AND sn.person_id = ?2
-               AND sn.stale_at IS NOT NULL
+               AND sn.stale_at IS NOT NULL AND {CERTAIN_SUMMARY}
                AND NOT EXISTS (
                    SELECT 1 FROM summary_nodes live
                    WHERE live.tenant_id = sn.tenant_id AND live.person_id = sn.person_id
@@ -1549,8 +1560,8 @@ impl MemoryDb {
                      AND live.stale_at IS NULL
                )
              ORDER BY sn.level ASC, sn.start_sequence ASC, sn.recorded_at DESC, sn.id
-             LIMIT ?3",
-        )?;
+             LIMIT ?3"
+        ))?;
         let stale_summary_ids = stale_summary_stmt
             .query_map(
                 params![input.tenant_id.0, input.person_id.0, limit as i64],
@@ -2610,7 +2621,7 @@ mod tests {
         });
         let ranked = db.project_memories(vq).unwrap();
 
-        // Attach a contradicting evidence link to `note:btree` and a stale summary node
+        // Summarize before the claim becomes contested.
         let btree_claim_id = ranked
             .iter()
             .find(|f| f.predicate == "note:btree")
@@ -2624,18 +2635,12 @@ mod tests {
             .evidence_ids[0]
             .clone();
         let other_ev_id = ranked[0].evidence_ids[0].clone();
-        db.connection
-            .execute(
-                "INSERT INTO claim_evidence (tenant_id, person_id, claim_id, evidence_id, relation, confidence_basis_points) VALUES ('local', 'me', ?1, ?2, '\"contradicts\"', 10000)",
-                params![btree_claim_id.0, other_ev_id.0],
-            )
-            .unwrap();
         let napped = db
             .nap(NapInput {
                 tenant_id: TenantId("local".into()),
                 person_id: PersonId("me".into()),
                 summary: "Temporary summary to mark stale".into(),
-                evidence_ids: vec![btree_ev_id],
+                evidence_ids: vec![btree_ev_id.clone()],
                 recorded_at: 50,
             })
             .unwrap();
@@ -2646,17 +2651,15 @@ mod tests {
             )
             .unwrap();
 
-        // Run dream and inspect categories (with centroids), category_suggestions, schemas, hubs, triadic_closure, contradictions, and stale_summary_ids
-        let pack = db
-            .dream(DreamInput {
-                tenant_id: TenantId("local".into()),
-                person_id: PersonId("me".into()),
-                model: Some("brain-vec".into()),
-                version: Some("v1".into()),
-                min_similarity_basis_points: 7_000,
-                limit: 20,
-            })
-            .unwrap();
+        let dream_input = || DreamInput {
+            tenant_id: TenantId("local".into()),
+            person_id: PersonId("me".into()),
+            model: Some("brain-vec".into()),
+            version: Some("v1".into()),
+            min_similarity_basis_points: 7_000,
+            limit: 20,
+        };
+        let pack = db.dream(dream_input()).unwrap();
 
         let db_cat = pack
             .categories
@@ -2699,9 +2702,28 @@ mod tests {
             a.reason == "triadic_closure:task:query_planner" && a.similarity_basis_points == 8_000
         }));
 
-        // Contradictions and stale summaries surfaced
-        assert_eq!(pack.contradictions, vec![btree_claim_id]);
         assert_eq!(pack.stale_summary_ids, vec![napped.summary_id]);
+        db.connection
+            .execute(
+                "INSERT INTO claim_evidence (tenant_id, person_id, claim_id, evidence_id, relation, confidence_basis_points) VALUES ('local', 'me', ?1, ?2, '\"contradicts\"', 10000)",
+                params![btree_claim_id.0, other_ev_id.0],
+            )
+            .unwrap();
+        let contested = db.dream(dream_input()).unwrap();
+        assert_eq!(contested.contradictions, vec![btree_claim_id]);
+        assert!(contested.stale_summary_ids.is_empty());
+        assert!(!contested.unsummarized_evidence_ids.contains(&btree_ev_id));
+        assert!(
+            contested
+                .category_suggestions
+                .iter()
+                .all(|s| s.predicate != "note:btree")
+        );
+        assert!(
+            db.project_memories(query("me", Some("Tofu"), Some("misc")))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

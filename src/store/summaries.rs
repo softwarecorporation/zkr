@@ -3,6 +3,13 @@ use super::*;
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+// Merge and parent rebuild store the union of all descendant citations on each node.
+pub(super) const CERTAIN_SUMMARY: &str = "NOT EXISTS (
+    SELECT 1 FROM json_each(sn.evidence_ids) citation
+    JOIN uncertain_evidence u ON u.evidence_id = citation.value
+    WHERE u.tenant_id = sn.tenant_id AND u.person_id = sn.person_id
+)";
+
 impl MemoryDb {
     pub fn nap(&mut self, input: NapInput) -> Result<Napped> {
         require_scope(&input.tenant_id, &input.person_id)?;
@@ -297,41 +304,25 @@ fn validate_evidence(
     }
 
     for chunk in evidence_ids.chunks(900) {
-        let placeholders = (3..3 + chunk.len())
-            .map(|index| format!("?{index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let query = format!(
-            "SELECT COUNT(*) FROM evidence WHERE tenant_id = ?1 AND person_id = ?2 AND deleted_at IS NULL AND id IN ({placeholders})"
-        );
-
-        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&tenant_id.0, &person_id.0];
-        params.extend(chunk.iter().map(|id| &id.0 as &dyn rusqlite::ToSql));
-
-        let count: usize =
-            transaction.query_row(&query, rusqlite::params_from_iter(params), |row| row.get(0))?;
-
-        if count != chunk.len() {
-            // Find the specific missing evidence to produce the exact error message
-            let chunk_json =
-                serde_json::to_string(&chunk.iter().map(|id| &id.0).collect::<Vec<_>>())
-                    .map_err(|e| Error::Invalid(e.to_string()))?;
-
-            let missing_id: String = transaction.query_row(
-                "SELECT value FROM json_each(?1)
+        let missing_id = transaction
+            .query_row(
+                "SELECT citation.value FROM json_each(?1) citation
                  WHERE NOT EXISTS (
-                     SELECT 1 FROM evidence
-                     WHERE id = value
-                       AND tenant_id = ?2
-                       AND person_id = ?3
-                       AND deleted_at IS NULL
+                     SELECT 1 FROM evidence e
+                     WHERE e.id = citation.value AND e.tenant_id = ?2 AND e.person_id = ?3
+                       AND e.deleted_at IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM uncertain_evidence u
+                           WHERE u.tenant_id = e.tenant_id AND u.person_id = e.person_id
+                             AND u.evidence_id = e.id
+                       )
                  )
                  LIMIT 1",
-                params![chunk_json, tenant_id.0, person_id.0],
-                |row| row.get(0),
-            )?;
-
+                params![serde_json::to_string(chunk)?, tenant_id.0, person_id.0],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(missing_id) = missing_id {
             return Err(Error::Invalid(format!(
                 "evidence {} is unavailable",
                 missing_id
@@ -373,9 +364,11 @@ fn live_summaries(
     person_id: &PersonId,
     max_bytes: u32,
 ) -> Result<Vec<MemorySummary>> {
-    let mut statement = connection.prepare(
-        "SELECT id, summary, evidence_ids, child_ids, start_sequence, end_sequence, level, recorded_at FROM summary_nodes WHERE tenant_id = ?1 AND person_id = ?2 AND stale_at IS NULL ORDER BY start_sequence, level, id",
-    )?;
+    let mut statement = connection.prepare(&format!(
+        "SELECT id, summary, evidence_ids, child_ids, start_sequence, end_sequence, level, recorded_at
+         FROM summary_nodes sn WHERE tenant_id = ?1 AND person_id = ?2 AND stale_at IS NULL
+           AND {CERTAIN_SUMMARY} ORDER BY start_sequence, level, id"
+    ))?;
     let rows = statement.query_map(params![tenant_id.0, person_id.0], |row| {
         summary_from_row_at(SummaryId(row.get(0)?), row, 1)
     })?;
@@ -478,10 +471,14 @@ fn summary_row(
     id: &SummaryId,
     live: bool,
 ) -> Result<MemorySummary> {
-    let stale = if live { " AND stale_at IS NULL" } else { "" };
+    let visibility = if live {
+        format!(" AND stale_at IS NULL AND {CERTAIN_SUMMARY}")
+    } else {
+        String::new()
+    };
     connection
         .query_row(
-            &format!("SELECT summary, evidence_ids, child_ids, start_sequence, end_sequence, level, recorded_at FROM summary_nodes WHERE id = ?1 AND tenant_id = ?2 AND person_id = ?3{stale}"),
+            &format!("SELECT summary, evidence_ids, child_ids, start_sequence, end_sequence, level, recorded_at FROM summary_nodes sn WHERE id = ?1 AND tenant_id = ?2 AND person_id = ?3{visibility}"),
             params![id.0, tenant_id.0, person_id.0],
             |row| summary_from_row(id.clone(), row),
         )

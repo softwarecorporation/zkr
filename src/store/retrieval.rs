@@ -1,4 +1,5 @@
 use super::*;
+use crate::Caution;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -49,6 +50,8 @@ impl MemoryDb {
         }
         let gaps = if items.is_empty() {
             vec!["no cited memory matched".to_owned()]
+        } else if items.iter().any(|item| item.caution.is_some()) {
+            vec!["Contested or unresolved items are evidence only. Confirm before acting or inferring a preference.".into()]
         } else {
             Vec::new()
         };
@@ -486,11 +489,48 @@ impl MemoryDb {
             })
             .optional()?
             .ok_or(Error::NotFound)?;
+        let claim_id = match &target {
+            RetrievalTarget::Claim(id) => Some(id.0.as_str()),
+            _ => None,
+        };
+        let (meaning, withheld, contradiction) = self.connection.prepare_cached(r#"
+            SELECT s.meaning, s.meaning IS NOT NULL AND s.origin_claim_id IS NULL,
+              (SELECT ce.evidence_id FROM claim_evidence ce
+               JOIN evidence x ON x.id=ce.evidence_id AND x.tenant_id=ce.tenant_id AND x.person_id=ce.person_id
+               JOIN sources y ON y.id=x.source_id AND y.tenant_id=x.tenant_id AND y.person_id=x.person_id
+               WHERE ce.tenant_id=?1 AND ce.person_id=?2 AND ce.relation='"contradicts"'
+                 AND ce.claim_id IN (SELECT ?4 WHERE ?4 IS NOT NULL UNION ALL
+                     SELECT claim_id FROM claim_evidence WHERE ?4 IS NULL AND tenant_id=?1 AND person_id=?2 AND evidence_id=?3 AND relation='"supports"')
+                 AND x.deleted_at IS NULL AND y.deleted_at IS NULL
+                 AND (y.feature_flag IS NULL OR y.feature_flag IN (SELECT value FROM json_each(?5)))
+                 AND (?6 IS NULL OR (y.captured_at<=?6 AND y.recorded_at<=?7 AND x.recorded_at<=?7))
+               ORDER BY x.recorded_at DESC, x.id LIMIT 1)
+            FROM evidence e JOIN sources s ON s.id=e.source_id AND s.tenant_id=e.tenant_id AND s.person_id=e.person_id
+            WHERE e.tenant_id=?1 AND e.person_id=?2 AND e.id=?3"#)?.query_row(
+                params![tenant_id.0,person_id.0,evidence_id,claim_id,features_json,as_of.map(|q|q.valid_at),as_of.map(|q|q.recorded_at)],
+                |row| Ok((row.get::<_,Option<String>>(0)?,row.get::<_,bool>(1)?,row.get::<_,Option<String>>(2)?)))?;
+        let mut evidence_ids = vec![EvidenceId(evidence_id)];
+        let (caution, excerpt) = if let Some(id) = contradiction {
+            evidence_ids.push(EvidenceId(id));
+            (
+                Some(Caution::Contested),
+                format!("[Contested; do not act] {excerpt}"),
+            )
+        } else if withheld {
+            (
+                Some(Caution::Unresolved),
+                format!("[Unresolved; evidence only] {excerpt}"),
+            )
+        } else {
+            (None, excerpt)
+        };
         Ok(RetrievalItem {
+            meaning: meaning.as_deref().map(serde_json::from_str).transpose()?,
+            caution,
             memory,
             excerpt: bounded_excerpt(excerpt),
             relevance_basis_points,
-            evidence_ids: vec![EvidenceId(evidence_id)],
+            evidence_ids,
         })
     }
     fn rerank_candidates(

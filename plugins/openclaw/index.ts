@@ -26,6 +26,45 @@ const Claim = Type.Object(
   },
   { additionalProperties: false },
 );
+const Reading = Type.Object(
+  {
+    intent: Type.Union([
+      Type.Literal("literal"),
+      Type.Literal("sarcasm"),
+      Type.Literal("joke"),
+      Type.Literal("figurative"),
+      Type.Literal("indirect"),
+      Type.Literal("hypothetical"),
+      Type.Literal("reported"),
+      Type.Literal("emotion"),
+      Type.Literal("uncertain"),
+      Type.Literal("retraction"),
+    ]),
+    paraphrase: Type.String({ minLength: 1 }),
+    temporal_scope: Type.Union([
+      Type.Literal("current"),
+      Type.Literal("temporary"),
+      Type.Literal("past"),
+      Type.Literal("conditional"),
+    ]),
+    commitment: Type.Union([
+      Type.Literal("assertion"),
+      Type.Literal("plan"),
+      Type.Literal("none"),
+    ]),
+  },
+  { additionalProperties: false },
+);
+const Meaning = Type.Object(
+  {
+    speaker: Type.String({ minLength: 1 }),
+    readings: Type.Array(Reading, { minItems: 1, maxItems: 8 }),
+    selected: Type.Optional(Type.Integer({ minimum: 0 })),
+    context_evidence_id: Type.Optional(Type.String({ minLength: 1 })),
+    withdraws_claim_id: Type.Optional(Type.String({ minLength: 1 })),
+  },
+  { additionalProperties: false },
+);
 const ProjectClaim = Type.Object(
   {
     subject: Type.Optional(Type.String({ minLength: 1 })),
@@ -187,6 +226,12 @@ export class ZkrMemoryManager implements MemorySearchManager {
     const from = params.from ?? 1;
     const lines = params.lines ?? 50;
     const selected = allLines.slice(from - 1, from - 1 + lines);
+    if (from > 1 && selected.length) {
+      const prefix = /^\[(?:Contested|Unresolved)\b[^\]\r\n]*\]/u.exec(
+        item.excerpt,
+      );
+      if (prefix) selected[0] = `${prefix[0]} ${selected[0]}`;
+    }
     const nextFrom = from + selected.length;
     return {
       text: selected.join("\n"),
@@ -317,7 +362,10 @@ export function tools(
       name: "zkr_store",
       label: "Store zkr memory",
       description:
-        "Store source evidence and an optional temporal claim in zkr memory",
+        "Store verbatim evidence and an optional claim. Supply meaning for uncertain or nonliteral speech and takebacks. " +
+        "List plausible readings; omit selected when ambiguous, otherwise use a zero-based index. " +
+        "With meaning, supply claim only for a selected current literal assertion (preference or profile_fact) or a selected current literal plan (task). " +
+        "For a takeback, select a current retraction with commitment none, set withdraws_claim_id to the prior claim ID and omit claim. A null claim_id means no new claim.",
       parameters: Type.Object(
         {
           kind: Type.Union([
@@ -332,6 +380,7 @@ export function tools(
           captured_at: Timestamp,
           recorded_at: Timestamp,
           claim: Type.Optional(Claim),
+          meaning: Type.Optional(Meaning),
         },
         { additionalProperties: false },
       ),
@@ -556,6 +605,7 @@ export const zkrPlugin = definePluginEntry({
         availableTools.has("memory_search")
           ? [
               "Search zkr memory before answering questions about prior user context.",
+              "Keep [Contested ...] and [Unresolved ...] labels when quoting memory. Do not treat those excerpts as settled facts.",
             ]
           : [],
       runtime: host.runtime(),

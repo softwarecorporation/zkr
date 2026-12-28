@@ -88,7 +88,7 @@ fn dispatch_command(
     let value = match command {
         "remember" => {
             let request = read_json::<RememberRequest>()?;
-            serde_json::to_value(database.remember_with_locator(request.memory, request.locator)?)?
+            serde_json::to_value(database.remember_request(request)?)?
         }
         "locator" => {
             serde_json::to_value(database.evidence_locator(read_json::<EvidenceLocatorInput>()?)?)?

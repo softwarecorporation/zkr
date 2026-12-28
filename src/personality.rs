@@ -1238,7 +1238,12 @@ impl Personality {
             as_of: None,
             enabled_features: vec![FEATURE_FLAG.into()],
         })?;
-        Ok(pack.items.into_iter().map(|item| item.excerpt).collect())
+        Ok(pack
+            .items
+            .into_iter()
+            .filter(|item| item.caution.is_none())
+            .map(|item| item.excerpt)
+            .collect())
     }
 }
 
