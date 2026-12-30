@@ -322,6 +322,22 @@ mod tests {
     }
 
     #[test]
+    fn record_rejects_blank_context_or_lesson_without_saving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = MemoryDb::open(tmp.path().join("memory.db")).unwrap();
+        let (tenant_id, person_id) = test_ids();
+        let mut improve = SelfImprove::new(db, tenant_id, person_id);
+
+        for (context, lesson) in [(" \t ", "pin versions"), ("deploy", "\n ")] {
+            assert!(matches!(
+                improve.record(context, "deploy", "failed", lesson),
+                Err(crate::Error::Invalid(_))
+            ));
+        }
+        assert!(improve.lessons("deploy", 5).unwrap().is_empty());
+    }
+
+    #[test]
     fn record_fails_with_invalid_tenant() {
         let tmp = tempfile::tempdir().unwrap();
         let db = MemoryDb::open(tmp.path().join("memory.db")).unwrap();
