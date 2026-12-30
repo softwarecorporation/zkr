@@ -665,6 +665,30 @@ fn profile_input_deserialization_rejects_legacy_fields() {
 }
 
 #[test]
+fn reviews_reject_an_individually_oversized_record() {
+    let mut db = MemoryDb::open(":memory:").unwrap();
+    let evidence = db.remember(remember_raw("a", "sam", "support")).unwrap();
+    db.store_review(ReviewInput {
+        tenant_id: TenantId("a".into()),
+        person_id: PersonId("sam".into()),
+        day: "2026-07-21".into(),
+        summary: "x".repeat(MAX_READ_PAGE_BYTES),
+        evidence_ids: vec![evidence.evidence_id],
+        recorded_at: 20,
+    })
+    .unwrap();
+
+    assert!(matches!(
+        db.reviews(ReviewsInput {
+            tenant_id: TenantId("a".into()),
+            person_id: PersonId("sam".into()),
+            limit: 1,
+        }),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
 fn profile_and_review_pages_are_byte_bounded() {
     let mut db = MemoryDb {
         connection: Connection::open_in_memory().unwrap(),

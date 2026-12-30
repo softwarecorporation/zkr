@@ -255,6 +255,25 @@ fn remember_rejects_blank_aliases() {
 }
 
 #[test]
+fn remember_limits_alias_count_and_unicode_length() {
+    let mut db = MemoryDb::open(":memory:").unwrap();
+    let mut store = |aliases| {
+        let mut input = remember_raw("a", "sam", "Loves pasta");
+        input.aliases = aliases;
+        db.remember(input)
+    };
+    let aliases = |count| (0..count).map(|i| format!("alias{i}")).collect();
+    store(aliases(32)).unwrap();
+    assert!(matches!(store(aliases(33)), Err(Error::Invalid(_))));
+
+    store(vec!["é".repeat(64)]).unwrap();
+    assert!(matches!(
+        store(vec!["é".repeat(65)]),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
 fn search_rejects_dense_query_with_enabled_features() {
     let mut db = MemoryDb {
         connection: Connection::open_in_memory().unwrap(),

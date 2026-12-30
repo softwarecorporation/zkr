@@ -2599,6 +2599,25 @@ mod tests {
     }
 
     #[test]
+    fn vector_search_ranks_by_the_unicode_term_after_a_long_prefix() {
+        let mut db = MemoryDb::open(":memory:").unwrap();
+        for (category, value) in [("work", "交通情報"), ("personal", "путешествие")]
+        {
+            db.remember_project(memory("Tofu", category, "me", value))
+                .unwrap();
+        }
+
+        for term in ["交通情報", "путешествие"] {
+            let mut q = query("me", Some("Tofu"), None);
+            q.vector_query = Some("the ".repeat(10_000) + term);
+            let ranked = db.project_memories(q).unwrap();
+            assert_eq!(ranked.len(), 2);
+            assert_eq!(ranked[0].value, term);
+            assert!(ranked[0].similarity_basis_points > ranked[1].similarity_basis_points);
+        }
+    }
+
+    #[test]
     fn dream_synthesizes_categories_schemas_and_associations() {
         let mut db = seeded_dream_db();
 
